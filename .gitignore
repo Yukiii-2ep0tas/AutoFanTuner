@@ -1,0 +1,28 @@
+# .NET / Visual Studio
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+TestResults/
+publish/
+release/
+
+# User local calibration data & runtime caches
+*.ebWebView2/
+AutoFanTuner.App.exe.WebView2/
+profiles/
+backups/
+*.pfx
+*.crt
+*.key
+
+# Node (relay-docker)
+relay-docker/node_modules/
+mobile-web/node_modules/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
