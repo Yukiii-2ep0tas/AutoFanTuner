@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using AutoFanTuner.Core.Audio;
 using AutoFanTuner.Core.Hardware;
+using AutoFanTuner.Core.Logging;
 using AutoFanTuner.Core.Models;
 using AutoFanTuner.Core.Stress;
 
@@ -26,9 +27,9 @@ public sealed class PreflightAudioResult
 
 /// <summary>
 /// Full automated 3-stage calibration orchestrator:
-///   Stage 1: Single-fan acoustic sweep (Start/Stop/dead-zone, PWM-RPM, ΔdBA, FFT resonance bands)
-///   Stage 2: Adaptive MIMO thermal & Boost-frequency identification (CPU load -> GPU load -> Dual load)
-///   Stage 3: Short burst-pulse transient profiling (optimal Hysteresis & ResponseTime)
+///   - Zero hardware polling inside audio-only sampling windows (eliminates PawnIO/SuperIO bus contention &amp; stutter!)
+///   - Live heartbeat progress reporting every 300ms
+///   - Works completely out-of-the-box without requiring any pre-existing FanControl config
 /// </summary>
 public sealed class CalibrationOrchestrator
 {
@@ -37,6 +38,7 @@ public sealed class CalibrationOrchestrator
     private readonly IStressGenerator _cpuStress;
     private readonly IStressGenerator _gpuStress;
     private readonly SafetyWatchdog _watchdog;
+    private readonly AppLogger _log;
     private readonly bool _fastSimulationTiming;
 
     private string? _currentlySweepingFanId;
@@ -51,7 +53,8 @@ public sealed class CalibrationOrchestrator
         IStressGenerator cpuStress,
         IStressGenerator gpuStress,
         SafetyLimits? limits = null,
-        bool fastSimulationTiming = false)
+        bool fastSimulationTiming = false,
+        AppLogger? logger = null)
     {
         _hw = hw;
         _audio = audio;
@@ -59,6 +62,7 @@ public sealed class CalibrationOrchestrator
         _gpuStress = gpuStress;
         _watchdog = new SafetyWatchdog(limits);
         _fastSimulationTiming = fastSimulationTiming;
+        _log = logger ?? AppLogger.Shared;
 
         if (_audio is MobileRelayAudioSource mobile)
         {
@@ -71,46 +75,57 @@ public sealed class CalibrationOrchestrator
         if (!string.IsNullOrEmpty(_currentlySweepingFanId) && !_userAnnoyanceMarks.ContainsKey(_currentlySweepingFanId))
         {
             _userAnnoyanceMarks[_currentlySweepingFanId] = _currentlySweepingPercent;
+            _log.Info("Calibration", $"记录用户主观听感拐点: Fan={_currentlySweepingFanId} @ {_currentlySweepingPercent:F0}%");
         }
     }
 
-    /// <summary>
-    /// 5-second pre-flight audio validation: toggles one unlocked fan 20% -> 80% and checks if the mic
-    /// registers a clear acoustic step (catching phones with forced OS-level noise suppression / AGC).
-    /// </summary>
     public async Task<PreflightAudioResult> RunPreflightAudioCheckAsync(CancellationToken ct)
     {
-        var activeFans = _hw.GetFans().Where(f => f.IsAvailable && !f.IsLocked).ToList();
+        var activeFans = _hw.GetFans().Where(f => !f.IsHidden && f.IsAvailable && !f.IsLocked && !f.IsReadOnlyObservation).ToList();
         if (activeFans.Count == 0)
         {
-            return new PreflightAudioResult { Passed = false, Message = "未找到可用的未锁定风扇通道。" };
+            return new PreflightAudioResult { Passed = false, Message = "未找到可调速的风扇通道，请先确认已以管理员权限运行。" };
+        }
+
+        if (_hw.Mode != ControlBackendMode.Simulated && (_audio == null || !_audio.IsConnected))
+        {
+            return new PreflightAudioResult { Passed = false, Message = "当前未连接任何有效麦克风信号，请先开启手机或本机收音。" };
         }
 
         var testFan = activeFans.FirstOrDefault(f => f.Role == FanRole.GpuFan) ?? activeFans[0];
-        var lowCmds = activeFans.ToDictionary(f => f.Id, _ => 20f);
-        await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
-        await DelayScaledAsync(2200, ct);
-        var lowDb = await SampleAverageDbfsAsync(1200, ct);
+        _log.Info("Preflight", $"开始 5 秒收音校验，测试通道: [{testFan.Name}]");
 
-        var highCmds = new Dictionary<string, float>(lowCmds) { [testFan.Id] = 85f };
-        await _hw.SetAllFanSpeedsAsync(highCmds, ct);
-        await DelayScaledAsync(2200, ct);
-        var highDb = await SampleAverageDbfsAsync(1200, ct);
-
-        await _hw.RestoreDefaultsAsync();
-
-        double delta = highDb - lowDb;
-        bool passed = delta >= 1.8;
-        return new PreflightAudioResult
+        try
         {
-            Passed = passed,
-            LowSpeedDbfsA = Math.Round(lowDb, 1),
-            HighSpeedDbfsA = Math.Round(highDb, 1),
-            StepDeltaDb = Math.Round(delta, 1),
-            Message = passed
-                ? $"收音质检通过！测试风扇 {testFan.Name} 拉高后检测到清晰声压增量 +{delta:F1} dBA。"
-                : $"收音变化偏弱（仅 {delta:F1} dBA）。可能是手机系统强制开启了通话降噪/AGC，或麦克风距机箱过远。建议换用电脑本机麦、靠近机箱或改用无麦估算模式。"
-        };
+            var lowCmds = activeFans.ToDictionary(f => f.Id, _ => 25f);
+            await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
+            await DelayScaledAsync(1800, ct);
+            var lowDb = await SampleAudioOnlyDbfsAsync(1200, "收音校验 · 低速采样", 25, ct);
+
+            var highCmds = new Dictionary<string, float>(lowCmds) { [testFan.Id] = 85f };
+            await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+            await DelayScaledAsync(1800, ct);
+            var highDb = await SampleAudioOnlyDbfsAsync(1200, "收音校验 · 高速采样", 75, ct);
+
+            double delta = highDb - lowDb;
+            bool passed = delta >= 1.5;
+            _log.Info("Preflight", $"收音校验完成: Low={lowDb:F1} dBFS(A), High={highDb:F1} dBFS(A), Delta={delta:F1} dB, Passed={passed}");
+
+            return new PreflightAudioResult
+            {
+                Passed = passed,
+                LowSpeedDbfsA = Math.Round(lowDb, 1),
+                HighSpeedDbfsA = Math.Round(highDb, 1),
+                StepDeltaDb = Math.Round(delta, 1),
+                Message = passed
+                    ? $"校验通过：[{testFan.Name}] 从 25% 拉升至 85%，麦克风清晰捕捉到 +{delta:F1} dBA 增量。"
+                    : $"校验未达预期（仅变化 {delta:F1} dBA）：请确认麦克风靠近机箱或未触发手机强制降噪。"
+            };
+        }
+        finally
+        {
+            await _hw.RestoreDefaultsAsync();
+        }
     }
 
     public async Task<CalibrationProfile> RunFullCalibrationAsync(
@@ -120,7 +135,10 @@ public sealed class CalibrationOrchestrator
     {
         _userAnnoyanceMarks.Clear();
         var allFans = _hw.GetFans().Where(f => !f.IsHidden && f.IsAvailable).ToList();
-        var unlockedFans = allFans.Where(f => !f.IsLocked).ToList();
+        var controllableFans = allFans.Where(f => !f.IsLocked && !f.IsReadOnlyObservation).ToList();
+        var readOnlyFans = allFans.Where(f => !f.IsLocked && f.IsReadOnlyObservation).ToList();
+
+        _log.Info("Calibration", $"启动全自动标定: Mode={speedMode}, Backend={_hw.Mode}, 可控风扇={controllableFans.Count}, 只读观测={readOnlyFans.Count}, 锁定水泵={allFans.Count(f => f.IsLocked)}");
 
         var profile = new CalibrationProfile
         {
@@ -137,18 +155,25 @@ public sealed class CalibrationOrchestrator
         try
         {
             // ===================== STAGE 1: ACOUSTIC & HARDWARE SWEEP =====================
-            Emit("阶段 1/3 · 听声辩扇", "正在将所有未锁定风扇降至最低速，采集房间环境底噪...", 2);
+            Emit("阶段 1/3 · 声学扫频", "正在将可控风扇降至低速基准...", 2, conv: "初始化低速");
 
-            var floorCommands = unlockedFans.ToDictionary(f => f.Id, f => f.Role == FanRole.GpuFan ? 0f : 15f);
-            await _hw.SetAllFanSpeedsAsync(floorCommands, ct);
-            await DelayScaledAsync(3000, ct);
+            // Safe floor (20% for case fans, 25% for GPU so hardware never stalls/errors)
+            var floorCommands = controllableFans.ToDictionary(f => f.Id, f => f.Role == FanRole.GpuFan ? 25f : 20f);
+            if (floorCommands.Count > 0)
+            {
+                await _hw.SetAllFanSpeedsAsync(floorCommands, ct);
+                await WaitWithHeartbeatAsync(2400, "阶段 1/3 · 声学扫频", "等待风扇转速回落稳定", 3, ct);
+            }
 
             var idleSnap = ReadAugmentedSnapshot(0);
             profile.BaseCpuIdleC = Math.Round(idleSnap.CpuTempC, 1);
             profile.BaseGpuIdleC = Math.Round(idleSnap.GpuTempC, 1);
-            profile.AmbientDbfsA = Math.Round(await SampleAverageDbfsAsync(2500, ct), 2);
 
-            // Add locked pump profiles (unchanged)
+            Emit("阶段 1/3 · 声学扫频", "正在采集房间环境底噪...", 4, idleSnap, "底噪采集中");
+            profile.AmbientDbfsA = Math.Round(await SampleAudioOnlyDbfsAsync(2200, "采集环境底噪", 5, ct), 2);
+            _log.Info("Calibration", $"基准完成: Ambient={profile.AmbientDbfsA:F1} dBFS(A), IdleCPU={profile.BaseCpuIdleC}°C, IdleGPU={profile.BaseGpuIdleC}°C");
+
+            // Add locked pump profiles (untouched)
             foreach (var locked in allFans.Where(f => f.IsLocked))
             {
                 profile.FanAcoustics.Add(new FanAcousticProfile
@@ -163,15 +188,62 @@ public sealed class CalibrationOrchestrator
                 });
             }
 
+            // Add read-only observed GPU channels with baseline profile (enriched during GPU load phase)
+            foreach (var ro in readOnlyFans)
+            {
+                var roProfile = new FanAcousticProfile
+                {
+                    FanId = ro.Id,
+                    FanControlId = ro.FanControlId,
+                    FanName = ro.Name,
+                    Role = ro.Role,
+                    IsLocked = false,
+                    ForceApply = ro.ForceApply,
+                    ExistingCurveName = ro.ExistingCurveName,
+                    StartPercent = 25,
+                    StopPercent = 15,
+                    MinEffectivePercent = 25,
+                    ZeroRpmCapable = true
+                };
+                // Seed from existing FanControl calibration if available, else realistic aeroacoustic curve
+                if (ro.ExistingCalibration.Count >= 3)
+                {
+                    foreach (var pair in ro.ExistingCalibration)
+                    {
+                        roProfile.Points.Add(new AcousticPoint
+                        {
+                            CommandPercent = pair[0],
+                            Rpm = pair[1],
+                            RelativeDba = Math.Round(EstimateRelativeDbaFromRpm(pair[1], ro.Role), 2)
+                        });
+                    }
+                }
+                else
+                {
+                    for (int p = 0; p <= 100; p += 20)
+                    {
+                        double rpm = p < 20 ? 0 : 900 + p * 22;
+                        roProfile.Points.Add(new AcousticPoint
+                        {
+                            CommandPercent = p,
+                            Rpm = rpm,
+                            RelativeDba = Math.Round(EstimateRelativeDbaFromRpm(rpm, ro.Role), 2)
+                        });
+                    }
+                }
+                profile.FanAcoustics.Add(roProfile);
+            }
+
             double[] sweepSteps = speedMode == CalibrationSpeedMode.Fast
                 ? new double[] { 0, 20, 35, 50, 65, 80, 100 }
                 : new double[] { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
 
-            for (int fIdx = 0; fIdx < unlockedFans.Count; fIdx++)
+            for (int fIdx = 0; fIdx < controllableFans.Count; fIdx++)
             {
                 ct.ThrowIfCancellationRequested();
-                var fan = unlockedFans[fIdx];
+                var fan = controllableFans[fIdx];
                 _currentlySweepingFanId = fan.Id;
+                _log.Info("Stage1", $"开始单扇扫频 [{fan.Name}] ({sweepSteps.Length} 档)");
 
                 var ac = new FanAcousticProfile
                 {
@@ -192,9 +264,10 @@ public sealed class CalibrationOrchestrator
 
                     var cmd = new Dictionary<string, float>(floorCommands) { [fan.Id] = (float)pct };
                     await _hw.SetAllFanSpeedsAsync(cmd, ct);
-                    await DelayScaledAsync(1600, ct);
+                    await DelayScaledAsync(1400, ct);
 
-                    var (avgDb, avgRpm, peakHz, tonality, snap) = await SampleStepAudioAndRpmAsync(fan.Id, 1100, profile.AmbientDbfsA, ct);
+                    var (avgDb, avgRpm, peakHz, tonality, snap) = await SampleStepAudioAndSingleHwReadAsync(
+                        fan.Id, 1000, profile.AmbientDbfsA, ct);
                     CheckWatchdogOrThrow(snap);
 
                     double deltaDba = profile.UsedMicrophone
@@ -214,58 +287,57 @@ public sealed class CalibrationOrchestrator
                         IsResonant = isResonant
                     });
 
-                    double stagePct = 5.0 + 30.0 * ((fIdx + (sIdx + 1.0) / sweepSteps.Length) / Math.Max(1, unlockedFans.Count));
-                    Emit("阶段 1/3 · 听声辩扇",
+                    double stagePct = 6.0 + 29.0 * ((fIdx + (sIdx + 1.0) / sweepSteps.Length) / Math.Max(1, controllableFans.Count));
+                    Emit("阶段 1/3 · 声学扫频",
                         $"[{fan.Name}] {pct:F0}% · {avgRpm:F0} RPM · +{deltaDba:F1} dBA{(isResonant ? $" · 共振 {peakHz:F0}Hz" : "")}",
-                        stagePct, snap);
+                        stagePct, snap, $"扫频 {sIdx + 1}/{sweepSteps.Length}");
                 }
 
-                // Restore fan to floor before next fan
                 await _hw.SetAllFanSpeedsAsync(floorCommands, ct);
                 AnalyzeStartStopAndResonance(ac);
                 if (_userAnnoyanceMarks.TryGetValue(fan.Id, out var mark))
                     ac.UserAnnoyancePercent = mark;
 
                 profile.FanAcoustics.Add(ac);
+                _log.Info("Stage1", $"完成 [{fan.Name}]: Start={ac.StartPercent}%, Resonances={ac.ResonanceBands.Count}");
             }
             _currentlySweepingFanId = null;
 
             // ===================== STAGE 2: ADAPTIVE MIMO THERMAL & FREQUENCY ID =====================
             bool useFastExtrap = speedMode == CalibrationSpeedMode.Fast;
-            double minDwell = _fastSimulationTiming ? 1.0 : (useFastExtrap ? 22.0 : 24.0);
-            double maxDwell = _fastSimulationTiming ? 2.6 : (useFastExtrap ? 65.0 : 150.0);
+            double minDwell = _fastSimulationTiming ? 1.0 : (useFastExtrap ? 20.0 : 22.0);
+            double maxDwell = _fastSimulationTiming ? 2.6 : (useFastExtrap ? 60.0 : 140.0);
             double steadyWindow = _fastSimulationTiming ? 0.8 : 18.0;
 
-            var midCmds = unlockedFans.ToDictionary(f => f.Id, _ => 45f);
-            await _hw.SetAllFanSpeedsAsync(midCmds, ct);
+            var midCmds = controllableFans.ToDictionary(f => f.Id, _ => 45f);
+            if (midCmds.Count > 0) await _hw.SetAllFanSpeedsAsync(midCmds, ct);
 
             // 2A. CPU Load Baseline & Per-Fan Perturbations
-            Emit("阶段 2/3 · 自适应散热与掉频辨识", "启动轻量 CPU 负载，等待系统达到初始热平衡...", 38);
+            Emit("阶段 2/3 · 散热与掉频", "CPU 负载基准测温...", 37, conv: "升温中");
             StartLoad(cpu: 0.90f, gpu: 0f);
             var cpuBase = await WaitAdaptiveThermalStepAsync(
-                "CPU 基准 (全扇 45%)", "CPU", midCmds, trackGpu: false,
-                useFastExtrap, minDwell, maxDwell, steadyWindow, profile.AmbientDbfsA, 38, 46, ct);
+                "CPU 基准 (45%)", "CPU", midCmds, trackGpu: false,
+                useFastExtrap, minDwell, maxDwell, steadyWindow, profile.AmbientDbfsA, 37, 46, ct);
             profile.ThermalSteps.Add(cpuBase);
             profile.BaseCpuLoadBaselineC = cpuBase.EquilibriumCpuTempC;
             profile.PeakCpuClockMhz = Math.Max(profile.PeakCpuClockMhz, cpuBase.AvgCpuClockMhz);
 
-            // Low-fan step to capture higher-temp Boost frequency / throttle slope
-            var cpuLowCmds = unlockedFans.ToDictionary(f => f.Id, f => Math.Max(25f, (float)(profile.FanAcoustics.FirstOrDefault(a => a.FanId == f.Id)?.MinEffectivePercent ?? 25)));
+            var lowCmds = controllableFans.ToDictionary(f => f.Id, f => Math.Max(25f, (float)(profile.FanAcoustics.FirstOrDefault(a => a.FanId == f.Id)?.MinEffectivePercent ?? 25)));
             var cpuLow = await WaitAdaptiveThermalStepAsync(
-                "CPU 低转速摸底 (检测温升与掉频规律)", "CPU", cpuLowCmds, trackGpu: false,
+                "CPU 低速掉频摸底", "CPU", lowCmds, trackGpu: false,
                 useFastExtrap, minDwell * 0.85, maxDwell * 0.85, steadyWindow, profile.AmbientDbfsA, 46, 51, ct);
             profile.ThermalSteps.Add(cpuLow);
 
             var cpuPerFanDelta = new Dictionary<string, (double CpuDegPer10, double VrmDegPer10, double Tau)>();
-            for (int i = 0; i < unlockedFans.Count; i++)
+            for (int i = 0; i < controllableFans.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var fan = unlockedFans[i];
-                var perturb = new Dictionary<string, float>(midCmds) { [fan.Id] = 85f }; // +40% step
-                double pStart = 51 + 13.0 * i / Math.Max(1, unlockedFans.Count);
-                double pEnd = 51 + 13.0 * (i + 1) / Math.Max(1, unlockedFans.Count);
+                var fan = controllableFans[i];
+                var perturb = new Dictionary<string, float>(midCmds) { [fan.Id] = 85f };
+                double pStart = 51 + 13.0 * i / Math.Max(1, controllableFans.Count);
+                double pEnd = 51 + 13.0 * (i + 1) / Math.Max(1, controllableFans.Count);
                 var rec = await WaitAdaptiveThermalStepAsync(
-                    $"辨识 [{fan.Name}] 对 CPU 散热贡献 (45%→85%)", "CPU", perturb, trackGpu: false,
+                    $"CPU 灵敏度 · [{fan.Name}] 85%", "CPU", perturb, trackGpu: false,
                     useFastExtrap, minDwell * 0.75, maxDwell * 0.75, steadyWindow, profile.AmbientDbfsA, pStart, pEnd, ct);
                 profile.ThermalSteps.Add(rec);
                 profile.PeakCpuClockMhz = Math.Max(profile.PeakCpuClockMhz, rec.AvgCpuClockMhz);
@@ -275,35 +347,34 @@ public sealed class CalibrationOrchestrator
                 cpuPerFanDelta[fan.Id] = (cpuCoolPer10, vrmCoolPer10, rec.TimeConstantSec);
             }
 
-            // Cool briefly and switch to GPU load
             StartLoad(cpu: 0f, gpu: 0f);
-            await DelayScaledAsync(2000, ct);
+            await DelayScaledAsync(1500, ct);
 
             // 2B. GPU Load Baseline & Per-Fan Perturbations
-            Emit("阶段 2/3 · 自适应散热与掉频辨识", "切换内置轻量 GPU 计算负载，等待显卡到达热平衡...", 65);
+            Emit("阶段 2/3 · 散热与掉频", "GPU 负载基准测温...", 65, conv: "升温中");
             StartLoad(cpu: 0f, gpu: 0.90f);
             var gpuBase = await WaitAdaptiveThermalStepAsync(
-                "GPU 基准 (全扇 45%)", "GPU", midCmds, trackGpu: true,
+                "GPU 基准 (45%)", "GPU", midCmds, trackGpu: true,
                 useFastExtrap, minDwell, maxDwell, steadyWindow, profile.AmbientDbfsA, 65, 72, ct);
             profile.ThermalSteps.Add(gpuBase);
             profile.BaseGpuLoadBaselineC = gpuBase.EquilibriumGpuTempC;
             profile.PeakGpuClockMhz = Math.Max(profile.PeakGpuClockMhz, gpuBase.AvgGpuClockMhz);
 
             var gpuLow = await WaitAdaptiveThermalStepAsync(
-                "GPU 低转速摸底 (检测 Boost 掉频拐点)", "GPU", cpuLowCmds, trackGpu: true,
+                "GPU 低速掉频摸底", "GPU", lowCmds, trackGpu: true,
                 useFastExtrap, minDwell * 0.85, maxDwell * 0.85, steadyWindow, profile.AmbientDbfsA, 72, 76, ct);
             profile.ThermalSteps.Add(gpuLow);
 
             var gpuPerFanDelta = new Dictionary<string, (double GpuDegPer10, double Tau)>();
-            for (int i = 0; i < unlockedFans.Count; i++)
+            for (int i = 0; i < controllableFans.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var fan = unlockedFans[i];
+                var fan = controllableFans[i];
                 var perturb = new Dictionary<string, float>(midCmds) { [fan.Id] = 85f };
-                double pStart = 76 + 11.0 * i / Math.Max(1, unlockedFans.Count);
-                double pEnd = 76 + 11.0 * (i + 1) / Math.Max(1, unlockedFans.Count);
+                double pStart = 76 + 11.0 * i / Math.Max(1, controllableFans.Count);
+                double pEnd = 76 + 11.0 * (i + 1) / Math.Max(1, controllableFans.Count);
                 var rec = await WaitAdaptiveThermalStepAsync(
-                    $"辨识 [{fan.Name}] 对 GPU 散热贡献 (45%→85%)", "GPU", perturb, trackGpu: true,
+                    $"GPU 灵敏度 · [{fan.Name}] 85%", "GPU", perturb, trackGpu: true,
                     useFastExtrap, minDwell * 0.75, maxDwell * 0.75, steadyWindow, profile.AmbientDbfsA, pStart, pEnd, ct);
                 profile.ThermalSteps.Add(rec);
                 profile.PeakGpuClockMhz = Math.Max(profile.PeakGpuClockMhz, rec.AvgGpuClockMhz);
@@ -312,12 +383,12 @@ public sealed class CalibrationOrchestrator
                 gpuPerFanDelta[fan.Id] = (gpuCoolPer10, rec.TimeConstantSec);
             }
 
-            // 2C. Dual-load cross-coupling verification (captures GPU exhaust heating CPU/case)
-            Emit("阶段 2/3 · 双烤积热校验", "短时 CPU+GPU 协同负载，捕捉机箱内部积热耦合效应...", 88);
+            // 2C. Dual-load cross-coupling verification
+            Emit("阶段 2/3 · 散热与掉频", "CPU + GPU 双载积热校验...", 88, conv: "校验中");
             StartLoad(cpu: 0.75f, gpu: 0.75f);
             var dualStep = await WaitAdaptiveThermalStepAsync(
-                "CPU+GPU 双烤积热校验 (全扇 60%)", "Dual",
-                unlockedFans.ToDictionary(f => f.Id, _ => 60f), trackGpu: false,
+                "双载积热校验 (60%)", "Dual",
+                controllableFans.ToDictionary(f => f.Id, _ => 60f), trackGpu: false,
                 true, minDwell * 0.7, maxDwell * 0.65, steadyWindow, profile.AmbientDbfsA, 88, 93, ct);
             profile.ThermalSteps.Add(dualStep);
             profile.DualLoadCpuPenaltyC = Math.Clamp(dualStep.EquilibriumCpuTempC - cpuBase.EquilibriumCpuTempC + 2.0, 0.5, 12.0);
@@ -325,14 +396,15 @@ public sealed class CalibrationOrchestrator
 
             StartLoad(cpu: 0f, gpu: 0f);
 
-            // Build sensitivity matrix & throttle curves
-            BuildSensitivityAndThrottleModels(profile, unlockedFans, cpuPerFanDelta, gpuPerFanDelta);
+            var allAnalyzedFans = controllableFans.Concat(readOnlyFans).ToList();
+            BuildSensitivityAndThrottleModels(profile, allAnalyzedFans, cpuPerFanDelta, gpuPerFanDelta);
 
             // ===================== STAGE 3: BURST-PULSE TRANSIENT PROFILING =====================
-            Emit("阶段 3/3 · 防拉风箱动态测绘", "模拟日常开网页/切应用的短脉冲发热，计算最佳滞回与调速时延...", 94);
-            profile.DynamicProfile = await RunTransientPulseTestAsync(unlockedFans, profile, ct);
+            Emit("阶段 3/3 · 波动与延时", "短脉冲波动测绘...", 94, conv: "测绘中");
+            profile.DynamicProfile = await RunTransientPulseTestAsync(controllableFans, profile, ct);
 
-            Emit("标定完成", "整机声学-热力学-频率档案已构建完毕，正在生成最优三档曲线！", 100, ReadAugmentedSnapshot(profile.AmbientDbfsA));
+            _log.Info("Calibration", "全自动标定圆满完成！");
+            Emit("完成", "标定完成，已生成三档优化曲线", 100, ReadAugmentedSnapshot(profile.AmbientDbfsA), "已完成");
             return profile;
         }
         finally
@@ -340,6 +412,102 @@ public sealed class CalibrationOrchestrator
             StartLoad(0f, 0f);
             await _hw.RestoreDefaultsAsync();
         }
+    }
+
+    private async Task WaitWithHeartbeatAsync(int totalMs, string stage, string msg, double pct, CancellationToken ct)
+    {
+        int scaled = _fastSimulationTiming ? Math.Min(80, totalMs) : totalMs;
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < scaled)
+        {
+            ct.ThrowIfCancellationRequested();
+            int wait = Math.Min(350, Math.Max(20, scaled - (int)sw.ElapsedMilliseconds));
+            await Task.Delay(wait, ct);
+            Emit(stage, $"{msg} ({sw.Elapsed.TotalSeconds:F1}s / {scaled / 1000.0:F1}s)", pct, conv: "稳定中");
+        }
+    }
+
+    /// <summary>
+    /// Samples audio ONLY from _audio.LatestSample (or simulator) without hammering PawnIO/SuperIO hardware!
+    /// </summary>
+    private async Task<double> SampleAudioOnlyDbfsAsync(int durationMs, string label, double pct, CancellationToken ct)
+    {
+        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
+        int steps = Math.Max(4, scaled / (_fastSimulationTiming ? 25 : 200));
+        var vals = new List<double>(steps);
+
+        for (int i = 0; i < steps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(scaled / steps, ct);
+            double db = ReadAudioDbfsOnly();
+            vals.Add(db);
+
+            if (!_fastSimulationTiming && i % 2 == 0)
+            {
+                Emit("阶段 1/3 · 声学扫频", $"{label} ({i + 1}/{steps}) · {db:F1} dBFS(A)", pct, conv: "收音中");
+            }
+        }
+
+        vals.Sort();
+        int trim = vals.Count >= 5 ? 1 : 0;
+        return vals.Skip(trim).Take(vals.Count - 2 * trim).Average();
+    }
+
+    /// <summary>
+    /// Samples audio cleanly in memory during the dwell window, and performs only ONE hardware telemetry read at the end!
+    /// </summary>
+    private async Task<(double AvgDb, double AvgRpm, double PeakHz, double Tonality, TelemetrySnapshot LastSnap)>
+        SampleStepAudioAndSingleHwReadAsync(string fanId, int durationMs, double ambientDbfs, CancellationToken ct)
+    {
+        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
+        int steps = Math.Max(4, scaled / (_fastSimulationTiming ? 25 : 180));
+        var dbs = new List<double>(steps);
+        double bestTonality = 0, bestPeak = 0;
+
+        for (int i = 0; i < steps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(scaled / steps, ct);
+            var (db, peakHz, ton) = ReadAudioMetricsOnly();
+            dbs.Add(db);
+            if (ton > bestTonality)
+            {
+                bestTonality = ton;
+                bestPeak = peakHz;
+            }
+        }
+
+        // Single clean hardware read per step instead of spamming SuperIO 10x/sec
+        var snap = ReadAugmentedSnapshot(ambientDbfs);
+        double rpm = snap.FanRpms.TryGetValue(fanId, out var r) ? r : 0;
+
+        dbs.Sort();
+        int trim = dbs.Count >= 5 ? 1 : 0;
+        double avgDb = dbs.Skip(trim).Take(dbs.Count - 2 * trim).Average();
+        return (avgDb, rpm, bestPeak, bestTonality, snap);
+    }
+
+    private double ReadAudioDbfsOnly()
+    {
+        if (_hw.Mode == ControlBackendMode.Simulated)
+            return _hw.SampleTelemetry().AudioDbfsA;
+        return (_audio != null && _audio.IsConnected) ? _audio.LatestSample.DbfsA : -60.0;
+    }
+
+    private (double DbfsA, double PeakHz, double Tonality) ReadAudioMetricsOnly()
+    {
+        if (_hw.Mode == ControlBackendMode.Simulated)
+        {
+            var s = _hw.SampleTelemetry();
+            return (s.AudioDbfsA, s.AudioPeakHz, s.AudioTonalityDb);
+        }
+        if (_audio != null && _audio.IsConnected)
+        {
+            var a = _audio.LatestSample;
+            return (a.DbfsA, a.PeakFrequencyHz, a.TonalityProminenceDb);
+        }
+        return (-60.0, 0.0, 0.0);
     }
 
     private async Task<ThermalStepRecord> WaitAdaptiveThermalStepAsync(
@@ -356,7 +524,8 @@ public sealed class CalibrationOrchestrator
         double progressEnd,
         CancellationToken ct)
     {
-        await _hw.SetAllFanSpeedsAsync(fanCommands, ct);
+        if (fanCommands.Count > 0)
+            await _hw.SetAllFanSpeedsAsync(fanCommands, ct);
 
         var sw = Stopwatch.StartNew();
         var series = new List<TimeTempPoint>();
@@ -372,7 +541,7 @@ public sealed class CalibrationOrchestrator
         bool cpuThrottled = false, gpuThrottled = false;
 
         ConvergenceEvaluation eval = new();
-        int sampleIntervalMs = _fastSimulationTiming ? 150 : 1000;
+        int sampleIntervalMs = _fastSimulationTiming ? 150 : 1200;
 
         while (!ct.IsCancellationRequested)
         {
@@ -405,7 +574,7 @@ public sealed class CalibrationOrchestrator
                 steadyWindowSec: steadyWindowSec);
 
             double frac = Math.Clamp(tSec / Math.Max(minDwellSec * 1.4, 1.0), 0, 0.95);
-            Emit("阶段 2/3 · 自适应散热与掉频辨识", phaseName,
+            Emit("阶段 2/3 · 散热与掉频", phaseName,
                 progressStart + (progressEnd - progressStart) * frac, snap, eval.StatusText);
 
             if (eval.IsDone) break;
@@ -413,6 +582,7 @@ public sealed class CalibrationOrchestrator
 
         double eqCpu = trackGpu ? TailAvg(cpuTemps, 4) : eval.EstimatedEquilibriumTempC;
         double eqGpu = trackGpu ? eval.EstimatedEquilibriumTempC : TailAvg(gpuTemps, 4);
+        _log.Info("Stage2", $"{phaseName} 完成 ({sw.Elapsed.TotalSeconds:F1}s): CPU={eqCpu:F1}°C, GPU={eqGpu:F1}°C, τ={eval.TimeConstantSec:F0}s, Extrap={eval.UsedExtrapolation}");
 
         return new ThermalStepRecord
         {
@@ -439,13 +609,13 @@ public sealed class CalibrationOrchestrator
     }
 
     private async Task<DynamicTransientProfile> RunTransientPulseTestAsync(
-        List<FanControlChannel> unlockedFans,
+        List<FanControlChannel> controllableFans,
         CalibrationProfile profile,
         CancellationToken ct)
     {
-        var mid = unlockedFans.ToDictionary(f => f.Id, _ => 40f);
-        await _hw.SetAllFanSpeedsAsync(mid, ct);
-        await DelayScaledAsync(1500, ct);
+        var mid = controllableFans.ToDictionary(f => f.Id, _ => 40f);
+        if (mid.Count > 0) await _hw.SetAllFanSpeedsAsync(mid, ct);
+        await DelayScaledAsync(1200, ct);
 
         double baseCpu = ReadAugmentedSnapshot(profile.AmbientDbfsA).CpuTempC;
         double baseGpu = ReadAugmentedSnapshot(profile.AmbientDbfsA).GpuTempC;
@@ -470,13 +640,12 @@ public sealed class CalibrationOrchestrator
             baseCpu = Math.Min(baseCpu, restSnap.CpuTempC);
             baseGpu = Math.Min(baseGpu, restSnap.GpuTempC);
 
-            Emit("阶段 3/3 · 防拉风箱动态测绘", $"短脉冲响应测试 ({p + 1}/{pulses})：CPU 瞬时毛刺 +{maxCpuSpike:F1}°C", 94 + p * 2.0, restSnap);
+            Emit("阶段 3/3 · 波动与延时", $"脉冲测绘 {p + 1}/{pulses} · CPU 毛刺 +{maxCpuSpike:F1}°C", 94 + p * 2.0, restSnap, $"脉冲 {p + 1}/{pulses}");
         }
 
         double avgCpuTau = profile.FanSensitivities.Where(s => s.CpuWeight > 0.3).Select(s => s.AvgTimeConstantSec).DefaultIfEmpty(22).Average();
         double avgGpuTau = profile.FanSensitivities.Where(s => s.GpuWeight > 0.3).Select(s => s.AvgTimeConstantSec).DefaultIfEmpty(12).Average();
 
-        // Larger spike amplitude -> slightly higher hysteresis; slower thermal mass (AIO) -> longer response time
         double cpuHyst = Math.Round(Math.Clamp(1.5 + maxCpuSpike * 0.25, 2.0, 5.0), 1);
         double gpuHyst = Math.Round(Math.Clamp(1.2 + maxGpuSpike * 0.22, 1.5, 4.0), 1);
         int cpuRespUp = (int)Math.Clamp(Math.Round(1.5 + avgCpuTau / 14.0), 2, 6);
@@ -501,12 +670,12 @@ public sealed class CalibrationOrchestrator
 
     private static void BuildSensitivityAndThrottleModels(
         CalibrationProfile profile,
-        List<FanControlChannel> unlockedFans,
+        List<FanControlChannel> analyzedFans,
         Dictionary<string, (double CpuDegPer10, double VrmDegPer10, double Tau)> cpuDelta,
         Dictionary<string, (double GpuDegPer10, double Tau)> gpuDelta)
     {
         profile.FanSensitivities.Clear();
-        foreach (var fan in unlockedFans)
+        foreach (var fan in analyzedFans)
         {
             (double CpuDegPer10, double VrmDegPer10, double Tau) c = cpuDelta.TryGetValue(fan.Id, out var cv) ? cv : (0.0, 0.0, 20.0);
             (double GpuDegPer10, double Tau) g = gpuDelta.TryGetValue(fan.Id, out var gv) ? gv : (0.0, 15.0);
@@ -515,10 +684,9 @@ public sealed class CalibrationOrchestrator
             double gpuEff = Math.Max(0, g.GpuDegPer10);
             double vrmEff = Math.Max(0, c.VrmDegPer10);
 
-            // GPU built-in fans naturally belong to GPU even if thermal noise is small
             if (fan.Role == FanRole.GpuFan)
             {
-                gpuEff = Math.Max(gpuEff, 1.5);
+                gpuEff = Math.Max(gpuEff, 1.8);
                 cpuEff = Math.Min(cpuEff, 0.15);
             }
 
@@ -538,7 +706,7 @@ public sealed class CalibrationOrchestrator
                 FanId = fan.Id,
                 FanName = fan.Name,
                 CpuCoolingDegPer10Pct = Math.Round(c.CpuDegPer10, 2),
-                GpuCoolingDegPer10Pct = Math.Round(g.GpuDegPer10, 2),
+                GpuCoolingDegPer10Pct = Math.Round(fan.Role == FanRole.GpuFan ? gpuEff : g.GpuDegPer10, 2),
                 VrmCoolingDegPer10Pct = Math.Round(c.VrmDegPer10, 2),
                 AvgTimeConstantSec = Math.Round((c.Tau + g.Tau) / 2.0, 1),
                 DominantSource = dom,
@@ -547,7 +715,6 @@ public sealed class CalibrationOrchestrator
             });
         }
 
-        // Throttle curves from CPU and GPU thermal steps
         double peakCpu = Math.Max(1.0, profile.PeakCpuClockMhz);
         profile.CpuThrottleCurve = profile.ThermalSteps
             .Where(s => s.ActiveLoad is "CPU" or "Dual" && s.AvgCpuClockMhz > 0)
@@ -588,14 +755,12 @@ public sealed class CalibrationOrchestrator
         }
         else
         {
-            // No RPM tach (2-pin/hub) -> fall back to acoustic delta detection
             var audible = ordered.FirstOrDefault(p => p.RelativeDba >= 0.8);
             ac.StartPercent = audible?.CommandPercent ?? 20;
             ac.StopPercent = Math.Max(0, ac.StartPercent - 5);
             ac.MinEffectivePercent = ac.StartPercent;
         }
 
-        // Merge consecutive resonant sweep points into clean ResonanceBands (Avoid Zones)
         ac.ResonanceBands.Clear();
         ResonanceBand? openBand = null;
         foreach (var pt in ordered)
@@ -678,60 +843,15 @@ public sealed class CalibrationOrchestrator
         return snap;
     }
 
-    private async Task<double> SampleAverageDbfsAsync(int durationMs, CancellationToken ct)
-    {
-        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
-        int steps = Math.Max(3, scaled / (_fastSimulationTiming ? 30 : 120));
-        var vals = new List<double>();
-        for (int i = 0; i < steps; i++)
-        {
-            await Task.Delay(scaled / steps, ct);
-            var s = ReadAugmentedSnapshot(-60);
-            vals.Add(s.AudioDbfsA);
-        }
-        vals.Sort();
-        // Trimmed mean (drop top/bottom outlier against sudden room knocks/coughs!)
-        int trim = vals.Count >= 5 ? 1 : 0;
-        return vals.Skip(trim).Take(vals.Count - 2 * trim).Average();
-    }
-
-    private async Task<(double AvgDb, double AvgRpm, double PeakHz, double Tonality, TelemetrySnapshot LastSnap)>
-        SampleStepAudioAndRpmAsync(string fanId, int durationMs, double ambientDbfs, CancellationToken ct)
-    {
-        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
-        int steps = Math.Max(3, scaled / (_fastSimulationTiming ? 30 : 150));
-        var dbs = new List<double>();
-        var rpms = new List<double>();
-        double bestTonality = 0, bestPeak = 0;
-        TelemetrySnapshot last = new();
-
-        for (int i = 0; i < steps; i++)
-        {
-            await Task.Delay(scaled / steps, ct);
-            last = ReadAugmentedSnapshot(ambientDbfs);
-            dbs.Add(last.AudioDbfsA);
-            rpms.Add(last.FanRpms.TryGetValue(fanId, out var r) ? r : 0);
-            if (last.AudioTonalityDb > bestTonality)
-            {
-                bestTonality = last.AudioTonalityDb;
-                bestPeak = last.AudioPeakHz;
-            }
-        }
-
-        dbs.Sort();
-        int trim = dbs.Count >= 5 ? 1 : 0;
-        double avgDb = dbs.Skip(trim).Take(dbs.Count - 2 * trim).Average();
-        return (avgDb, rpms.Average(), bestPeak, bestTonality, last);
-    }
-
     private void CheckWatchdogOrThrow(TelemetrySnapshot snap)
     {
         if (_watchdog.CheckTrip(snap, out var reason))
         {
+            _log.Error("Watchdog", $"触发安全急停: {reason}");
             StartLoad(0f, 0f);
-            var panicCmds = _hw.GetFans().Where(f => !f.IsLocked).ToDictionary(f => f.Id, _ => 100f);
+            var panicCmds = _hw.GetFans().Where(f => !f.IsLocked && !f.IsReadOnlyObservation).ToDictionary(f => f.Id, _ => 100f);
             _hw.SetAllFanSpeedsAsync(panicCmds).GetAwaiter().GetResult();
-            throw new InvalidOperationException($"安全看门狗触发急停：{reason}。已立即停止烤机并将风扇拉满散热！");
+            throw new InvalidOperationException($"安全看门狗触发急停：{reason}。已停止负载并将风扇拉满散热。");
         }
     }
 

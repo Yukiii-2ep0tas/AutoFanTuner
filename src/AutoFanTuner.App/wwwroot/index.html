@@ -60,6 +60,12 @@
           </div>
         </div>
 
+        <button id="btnOpenLogs" class="rail-action">
+          <i data-lucide="file-text"></i>
+          <span>运行日志</span>
+          <span id="logErrBadge" class="badge-err hidden">0</span>
+        </button>
+
         <button id="btnLoadSaved" class="rail-action hidden">
           <i data-lucide="folder-open"></i>
           <span>上次档案</span>
@@ -82,19 +88,8 @@
           </div>
 
           <div class="bar-controls">
-            <div class="segmented" id="backendSegment">
-              <button class="seg-btn active" data-mode="CoDriveFanControl">
-                <i data-lucide="link-2"></i><span>FanControl 协同</span>
-              </button>
-              <button class="seg-btn" data-mode="DirectLhm">
-                <i data-lucide="hard-drive"></i><span>硬件直驱</span>
-              </button>
-              <button class="seg-btn" data-mode="Simulated">
-                <i data-lucide="sparkles"></i><span>仿真体验</span>
-              </button>
-            </div>
-            <button id="btnRescan" class="icon-btn" title="重新扫描">
-              <i data-lucide="refresh-cw"></i>
+            <button id="btnRescan" class="btn btn-ghost">
+              <i data-lucide="refresh-cw"></i><span>重新扫描</span>
             </button>
           </div>
         </header>
@@ -131,7 +126,7 @@
         <footer class="action-bar">
           <div class="action-left">
             <span class="status-pill" id="fanCountChip">
-              <i data-lucide="fan"></i><span id="fanCountText">0 组风扇</span>
+              <i data-lucide="fan"></i><span id="fanCountText">0 组通道</span>
             </span>
           </div>
           <button class="btn btn-primary btn-lg" id="btnNextTo2">
@@ -154,7 +149,7 @@
         </header>
 
         <div class="audio-workspace">
-          <!-- Left Column: Step 2.1 Choose Source -->
+          <!-- Left Column: Source Picker -->
           <div class="audio-nav">
             <button class="source-card active" data-audio="mobile-cloud">
               <i data-lucide="smartphone"></i>
@@ -193,15 +188,14 @@
             </button>
           </div>
 
-          <!-- Right Column: Step 2.2 Connect & Live Meter -->
+          <!-- Right Column: Connect + Live Meter -->
           <div class="audio-detail">
-            <!-- Sub-pane: Mobile Cloud -->
             <div class="audio-pane active" id="pane-mobile-cloud">
               <div class="connect-box">
                 <div class="field-row">
                   <div class="input-wrap">
                     <i data-lucide="globe"></i>
-                    <input id="cloudRelayInput" class="input" type="url" placeholder="https://your-edgeone-or-tencent-domain" />
+                    <input id="cloudRelayInput" class="input" type="url" placeholder="https://your-domain" />
                   </div>
                   <button id="btnConnectCloud" class="btn btn-primary">
                     <i data-lucide="qr-code"></i><span>生成扫码</span>
@@ -221,7 +215,6 @@
               </div>
             </div>
 
-            <!-- Sub-pane: Local WASAPI Mic -->
             <div class="audio-pane" id="pane-wasapi">
               <div class="connect-box">
                 <div class="field-row">
@@ -233,7 +226,6 @@
               </div>
             </div>
 
-            <!-- Sub-pane: Pure Offline LAN HTTPS -->
             <div class="audio-pane" id="pane-mobile-lan">
               <div class="connect-box">
                 <div class="field-row">
@@ -256,7 +248,6 @@
               </div>
             </div>
 
-            <!-- Sub-pane: No Mic -->
             <div class="audio-pane" id="pane-none">
               <div class="connect-box empty-state">
                 <i data-lucide="volume-x"></i>
@@ -264,7 +255,6 @@
               </div>
             </div>
 
-            <!-- Unified Live Meter + 5s Check -->
             <div class="meter-panel">
               <div class="meter-metrics">
                 <div class="metric-mini">
@@ -333,7 +323,6 @@
           </div>
         </header>
 
-        <!-- Visual 3-Stage Pipeline -->
         <div class="pipeline-strip">
           <div class="pipe-node" id="pipe1">
             <span class="pipe-idx">1</span>
@@ -363,7 +352,6 @@
           <div id="calProgressFill" class="prog-fill"></div>
         </div>
 
-        <!-- Live Metrics -->
         <div class="live-kpi-row">
           <div class="kpi-tile">
             <div class="kpi-head"><i data-lucide="cpu"></i><span>CPU</span></div>
@@ -385,7 +373,6 @@
           </div>
         </div>
 
-        <!-- Live Status & Scrolling Chart -->
         <div class="chart-card flex-1">
           <div class="chart-card-head">
             <strong id="calStatusMsg">就绪</strong>
@@ -439,7 +426,6 @@
           </div>
         </header>
 
-        <!-- Sliders + Predicted KPIs -->
         <div class="tune-row">
           <div class="sliders-box">
             <div class="slider-ctrl">
@@ -481,7 +467,6 @@
           </div>
         </div>
 
-        <!-- Master-Detail: Fan List -> Curve Graph -->
         <div class="curve-workspace">
           <div class="plan-list" id="fanPlanList"></div>
 
@@ -521,6 +506,41 @@
 
     <!-- Toast Host -->
     <div id="toastHost" class="toast-host"></div>
+
+    <!-- Action Result Confirmation Dialog -->
+    <div id="resultModal" class="modal hidden">
+      <div class="dialog-card">
+        <div id="resultIconWrap" class="dialog-icon ok">
+          <i data-lucide="check-circle-2"></i>
+        </div>
+        <h3 id="resultTitle">执行成功</h3>
+        <div id="resultMessage" class="dialog-msg"></div>
+        <div class="dialog-actions">
+          <button id="btnResultLogs" class="btn btn-ghost hidden">
+            <i data-lucide="file-text"></i><span>查看日志</span>
+          </button>
+          <button id="btnResultOk" class="btn btn-primary">
+            <i data-lucide="check"></i><span>确定</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Logs Drawer / Modal -->
+    <div id="logModal" class="modal hidden">
+      <div class="modal-card log-card">
+        <div class="modal-head">
+          <strong><i data-lucide="file-text"></i> 运行日志</strong>
+          <div class="bar-controls">
+            <button id="btnCopyLogs" class="btn btn-ghost btn-sm"><i data-lucide="copy"></i><span>复制</span></button>
+            <button id="btnOpenLogDir" class="btn btn-ghost btn-sm"><i data-lucide="folder-open"></i><span>日志目录</span></button>
+            <button id="btnClearLogs" class="btn btn-ghost btn-sm"><i data-lucide="trash-2"></i><span>清空</span></button>
+            <button id="btnCloseLogs" class="icon-btn"><i data-lucide="x"></i></button>
+          </div>
+        </div>
+        <div id="logListBody" class="log-body mono"></div>
+      </div>
+    </div>
 
     <!-- Universal Parameter Table Modal -->
     <div id="tableModal" class="modal hidden">

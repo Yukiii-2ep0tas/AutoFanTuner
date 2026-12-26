@@ -91,10 +91,25 @@ public sealed class FanControlExporter
             EnsureControlUpdated(controlsArray, plan, updateCurveBinding: true);
         }
 
-        // Ensure temperature sensors referenced by curves exist in TemperatureSensors if building from scratch
-        if (fcNode["TemperatureSensors"] is not JsonArray)
+        // Ensure temperature sensors & fan sensors exist when generating completely out-of-the-box without an existing userConfig.json
+        if (fcNode["TemperatureSensors"] is not JsonArray tArr || tArr.Count == 0)
         {
             fcNode["TemperatureSensors"] = BuildMinimalTempSensors(profile);
+        }
+        if (fcNode["FanSensors"] is not JsonArray fArr || fArr.Count == 0)
+        {
+            var fanSensors = new JsonArray();
+            foreach (var plan in optimization.FanPlans)
+            {
+                var rpmId = plan.FanControlId.Replace("/control/", "/fan/");
+                fanSensors.Add(new JsonObject
+                {
+                    ["Identifier"] = rpmId,
+                    ["IsHidden"] = false,
+                    ["NickName"] = plan.FanName
+                });
+            }
+            fcNode["FanSensors"] = fanSensors;
         }
 
         return root.ToJsonString(PrettyJson);

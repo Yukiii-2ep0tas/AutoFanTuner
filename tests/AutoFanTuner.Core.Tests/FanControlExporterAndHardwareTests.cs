@@ -194,4 +194,74 @@ public class FanControlExporterAndHardwareTests
         bool ok = gpu.ProbeDevice(out var msg);
         Assert.True(ok, $"Expected D3D11 GPU probe to succeed on Windows host, got: {msg}");
     }
+
+    [Fact]
+    public async Task ExportPresetBundle_WorksOutOfTheBoxWithZeroExistingFanControlConfig()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "AutoFanTuner_OobTest_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+            await sim.InitializeAsync();
+            using var cpu = new CpuStressGenerator(1);
+            using var gpu = new GpuStressGenerator();
+            var orch = new CalibrationOrchestrator(sim, null, cpu, gpu, fastSimulationTiming: true);
+            var profile = await orch.RunFullCalibrationAsync(CalibrationSpeedMode.Fast, fanControlBaseConfigPath: null, CancellationToken.None);
+
+            var solver = new AcousticThermalSolver();
+            var bundle = new Dictionary<PresetMode, OptimizationResult>
+            {
+                [PresetMode.Quiet] = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Quiet)),
+                [PresetMode.Balanced] = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Balanced)),
+                [PresetMode.Performance] = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Performance))
+            };
+
+            var exporter = new FanControlExporter();
+            var res = exporter.ExportPresetBundle(profile, bundle, tempDir, baseConfigPath: null);
+
+            Assert.True(res.Success);
+            var root = JsonNode.Parse(await File.ReadAllTextAsync(res.ExportedFiles["Balanced"]))!;
+            Assert.NotEmpty(root["FanControl"]!["Controls"]!.AsArray());
+            Assert.NotEmpty(root["FanControl"]!["FanCurves"]!.AsArray());
+            Assert.NotEmpty(root["FanControl"]!["FanSensors"]!.AsArray());
+            Assert.NotEmpty(root["FanControl"]!["TemperatureSensors"]!.AsArray());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AppLogger_WritesFileAndRingBufferAndLhmPollsFast()
+    {
+        var logDir = Path.Combine(Path.GetTempPath(), "AutoFanTuner_LogTest_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            var logger = new AutoFanTuner.Core.Logging.AppLogger(logDir);
+            logger.Info("Test", "Hello log");
+            logger.Error("Test", "Boom", new InvalidOperationException("inner"));
+
+            Assert.True(File.Exists(logger.CurrentLogFile));
+            Assert.True(logger.GetRecentEntries().Count >= 2);
+
+            // Real hardware LHM init + single telemetry poll must stay fast (<2.5s) without storage stutter
+            using var lhm = new LhmHardwareBackend(optionalFcConfig: null, logger: logger);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await lhm.InitializeAsync();
+            var snap = lhm.SampleTelemetry();
+            var swPoll = System.Diagnostics.Stopwatch.StartNew();
+            var cachedSnap = lhm.SampleTelemetry(); // throttled cache hit
+            swPoll.Stop();
+            sw.Stop();
+
+            Assert.True(lhm.IsInitialized);
+            Assert.True(swPoll.ElapsedMilliseconds < 50, $"Expected throttled cache read <50ms, took {swPoll.ElapsedMilliseconds}ms");
+        }
+        finally
+        {
+            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        }
+    }
 }

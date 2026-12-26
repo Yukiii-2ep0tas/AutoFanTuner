@@ -1,11 +1,15 @@
+using System.Diagnostics;
 using LibreHardwareMonitor.Hardware;
 using AutoFanTuner.Core.FanControl;
+using AutoFanTuner.Core.Logging;
 using AutoFanTuner.Core.Models;
 
 namespace AutoFanTuner.Core.Hardware;
 
 /// <summary>
-/// Direct hardware sensor + PWM control backend built on LibreHardwareMonitorLib (0.9.6 + PawnIO).
+/// Out-of-the-box hardware sensor + direct PWM control backend built on LibreHardwareMonitorLib 0.9.6 + PawnIO.
+/// Does NOT require any pre-existing FanControl userConfig.json!
+/// Explicitly disables Storage/Controller/Memory/Network polling to eliminate Windows stutter and PawnIO contention.
 /// </summary>
 public sealed class LhmHardwareBackend : IHardwareBackend
 {
@@ -21,32 +25,42 @@ public sealed class LhmHardwareBackend : IHardwareBackend
     private readonly List<ISensor> _cpuPowerSensors = new();
     private readonly List<ISensor> _gpuPowerSensors = new();
     private readonly List<ISensor> _throttleSensors = new();
-    private readonly ParsedFanControlBaseConfig? _baseConfig;
+    private readonly ParsedFanControlBaseConfig? _optionalFcConfig;
+    private readonly AppLogger _log;
     private readonly object _sync = new();
+
+    private TelemetrySnapshot? _cachedSnap;
+    private DateTime _lastPollUtc = DateTime.MinValue;
+    private readonly TimeSpan _minPollInterval = TimeSpan.FromMilliseconds(650);
 
     public ControlBackendMode Mode => ControlBackendMode.DirectLhm;
     public bool IsInitialized { get; private set; }
 
-    public LhmHardwareBackend(ParsedFanControlBaseConfig? baseConfig = null)
+    public LhmHardwareBackend(ParsedFanControlBaseConfig? optionalFcConfig = null, AppLogger? logger = null)
     {
-        _baseConfig = baseConfig;
+        _optionalFcConfig = optionalFcConfig;
+        _log = logger ?? AppLogger.Shared;
     }
 
     public Task InitializeAsync(CancellationToken ct = default)
     {
         lock (_sync)
         {
+            var sw = Stopwatch.StartNew();
             DisposeComputer();
 
+            // CRITICAL: Only enable CPU + GPU + Motherboard (matching FanControl's own safe settings!).
+            // Disabling Storage/Controller/Memory/Network prevents DiskInfoToolkit/HidSharp IOCTL freezes!
             _computer = new Computer
             {
                 IsCpuEnabled = true,
                 IsGpuEnabled = true,
                 IsMotherboardEnabled = true,
-                IsControllerEnabled = true,
-                IsStorageEnabled = true,
+                IsControllerEnabled = false,
+                IsStorageEnabled = false,
                 IsMemoryEnabled = false,
-                IsNetworkEnabled = false
+                IsNetworkEnabled = false,
+                IsPsuEnabled = false
             };
 
             _computer.Open();
@@ -54,6 +68,9 @@ public sealed class LhmHardwareBackend : IHardwareBackend
 
             DiscoverSensors();
             IsInitialized = true;
+            _lastPollUtc = DateTime.MinValue;
+            sw.Stop();
+            _log.Info("Hardware", $"LHM 初始化完成 ({sw.ElapsedMilliseconds}ms)：发现 {_fans.Count} 组风扇通道，{_temps.Count} 个温度传感器");
         }
         return Task.CompletedTask;
     }
@@ -75,12 +92,10 @@ public sealed class LhmHardwareBackend : IHardwareBackend
 
         var allSensors = new List<(IHardware Hw, ISensor Sensor)>();
         foreach (var hw in _computer.Hardware)
-        {
             CollectSensorsRecursive(hw, allSensors);
-        }
 
-        var baseControlMap = _baseConfig?.Controls.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase)
-                             ?? new Dictionary<string, FanControlChannel>(StringComparer.OrdinalIgnoreCase);
+        var optionalFcMap = _optionalFcConfig?.Controls.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase)
+                            ?? new Dictionary<string, FanControlChannel>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var (hw, sensor) in allSensors)
         {
@@ -134,72 +149,118 @@ public sealed class LhmHardwareBackend : IHardwareBackend
             }
         }
 
-        // Build controllable fan list
+        // 1. Discover every writable PWM/DC control exposed directly by LHM (works with ZERO FanControl config!)
+        bool discoveredGpuControl = false;
+        int mbIndex = 1;
         foreach (var (hw, sensor) in allSensors)
         {
             if (sensor.SensorType != SensorType.Control || sensor.Control == null) continue;
             var id = sensor.Identifier.ToString();
             _controlSensors[id] = sensor;
 
-            baseControlMap.TryGetValue(id, out var fcMeta);
+            optionalFcMap.TryGetValue(id, out var fcMeta);
             bool isGpu = IsGpuHardware(hw.HardwareType);
+            if (isGpu) discoveredGpuControl = true;
 
-            // Try to match paired RPM sensor (either from FanControl config or same index under same SuperIO/GPU)
+            // Match paired RPM sensor automatically (no userConfig.json required)
             string? pairedRpmId = fcMeta?.PairedRpmSensorId;
             if (string.IsNullOrEmpty(pairedRpmId) || !_rpmSensors.ContainsKey(pairedRpmId))
             {
-                var guessedRpmId = id.Replace("/control/", "/fan/");
-                if (_rpmSensors.ContainsKey(guessedRpmId))
-                    pairedRpmId = guessedRpmId;
+                var guessed = id.Replace("/control/", "/fan/");
+                if (_rpmSensors.ContainsKey(guessed))
+                    pairedRpmId = guessed;
             }
 
             float currentRpm = (pairedRpmId != null && _rpmSensors.TryGetValue(pairedRpmId, out var rpmS))
                 ? (rpmS.Value ?? 0f)
                 : 0f;
 
-            // Map LHM GPU control id to FanControl ADLX/NVAPI id if present in baseConfig
+            // Skip completely dead/empty motherboard headers when no FanControl config explicitly enabled them
+            bool looksConnected = isGpu || currentRpm > 50 || (fcMeta != null && !fcMeta.IsHidden && fcMeta.IsAvailable);
+
+            // Map to FanControl ID (uses LHM ID natively out-of-the-box; inherits ADLX/NVAPI ID if present)
             string fcId = fcMeta?.FanControlId ?? id;
-            if (isGpu && fcMeta == null && _baseConfig != null)
+            if (isGpu && fcMeta == null && _optionalFcConfig != null)
             {
-                var fcGpuCtrl = _baseConfig.Controls.FirstOrDefault(c => c.Role == FanRole.GpuFan && !c.IsHidden);
-                if (fcGpuCtrl != null) fcId = fcGpuCtrl.FanControlId;
+                var fcGpu = _optionalFcConfig.Controls.FirstOrDefault(c => c.Role == FanRole.GpuFan && !c.IsHidden);
+                if (fcGpu != null) fcId = fcGpu.FanControlId;
             }
 
-            bool isHidden = fcMeta?.IsHidden ?? false;
-            var channel = new FanControlChannel
+            string displayName = !string.IsNullOrWhiteSpace(fcMeta?.Name)
+                ? fcMeta!.Name
+                : (isGpu ? $"{hw.Name} 风扇" : $"风扇通道 #{mbIndex} ({hw.Name})");
+            if (!isGpu) mbIndex++;
+
+            _fans.Add(new FanControlChannel
             {
                 Id = id,
                 FanControlId = fcId,
                 PairedRpmSensorId = pairedRpmId,
                 FanControlPairedRpmId = fcMeta?.FanControlPairedRpmId ?? pairedRpmId,
-                Name = fcMeta?.Name ?? $"{hw.Name} - {sensor.Name}",
+                Name = displayName,
                 HardwareName = hw.Name,
                 Role = isGpu ? FanRole.GpuFan : FanRole.CaseOrRadiator,
-                IsHidden = isHidden,
-                IsAvailable = !isHidden && (currentRpm > 0 || fcMeta?.IsAvailable == true || isGpu),
+                IsHidden = !looksConnected,
+                IsAvailable = looksConnected,
+                IsReadOnlyObservation = false,
                 ForceApply = fcMeta?.ForceApply ?? isGpu,
                 CurrentPercent = sensor.Value ?? 0f,
                 CurrentRpm = currentRpm,
                 ExistingCurveName = fcMeta?.ExistingCurveName,
                 ExistingCalibration = fcMeta?.ExistingCalibration ?? new List<double[]>()
-            };
-
-            _fans.Add(channel);
+            });
         }
 
-        PumpDetector.ApplyDetection(_fans, _baseConfig?.FlatCurvePercents);
+        // 2. If GPU has an RPM fan sensor in LHM (e.g. AMD RX 9070 XT via ADLX) but LHM didn't expose a writable IControl,
+        // still expose it as an observable GPU channel so we monitor its temp/clock/RPM and export its optimized FanControl curve!
+        if (!discoveredGpuControl)
+        {
+            var gpuFanRpm = allSensors.FirstOrDefault(x => IsGpuHardware(x.Hw.HardwareType) && x.Sensor.SensorType == SensorType.Fan);
+            var fcGpuCtrl = _optionalFcConfig?.Controls.FirstOrDefault(c => c.Role == FanRole.GpuFan && !c.IsHidden);
+            if (gpuFanRpm.Sensor != null || fcGpuCtrl != null)
+            {
+                var gpuHwName = gpuFanRpm.Hw?.Name ?? fcGpuCtrl?.HardwareName ?? "GPU";
+                var rpmId = gpuFanRpm.Sensor?.Identifier.ToString();
+                var fcId = fcGpuCtrl?.FanControlId ?? (rpmId?.Replace("/fan/", "/control/") ?? "GPU/control/0");
+                _fans.Add(new FanControlChannel
+                {
+                    Id = fcId,
+                    FanControlId = fcId,
+                    PairedRpmSensorId = rpmId,
+                    FanControlPairedRpmId = fcGpuCtrl?.FanControlPairedRpmId ?? rpmId,
+                    Name = fcGpuCtrl?.Name ?? $"{gpuHwName} 风扇",
+                    HardwareName = gpuHwName,
+                    Role = FanRole.GpuFan,
+                    IsHidden = false,
+                    IsAvailable = true,
+                    IsReadOnlyObservation = true,
+                    ForceApply = true,
+                    CurrentPercent = 30f,
+                    CurrentRpm = gpuFanRpm.Sensor?.Value ?? 0f,
+                    ExistingCurveName = fcGpuCtrl?.ExistingCurveName,
+                    ExistingCalibration = fcGpuCtrl?.ExistingCalibration ?? new List<double[]>()
+                });
+                _log.Info("Hardware", $"GPU 通道 [{gpuHwName}] 以只读观测模式接入（测算中实时追踪温度/频率/RPM，导出时直接写入 FanControl 曲线）");
+            }
+        }
+
+        PumpDetector.ApplyDetection(_fans, _optionalFcConfig?.FlatCurvePercents);
+
+        foreach (var f in _fans.Where(x => !x.IsHidden))
+        {
+            _log.Info("Hardware", $"通道就绪: [{f.Name}] Id={f.Id} Role={f.Role} RPM={f.CurrentRpm:F0} Locked={f.IsLocked} ReadOnly={f.IsReadOnlyObservation}");
+        }
     }
 
     private string MapToFanControlTempId(string lhmId, TempSensorCategory category)
     {
-        if (_baseConfig == null) return lhmId;
-        if (_baseConfig.TempSensors.Any(t => t.FanControlId.Equals(lhmId, StringComparison.OrdinalIgnoreCase)))
+        if (_optionalFcConfig == null) return lhmId;
+        if (_optionalFcConfig.TempSensors.Any(t => t.FanControlId.Equals(lhmId, StringComparison.OrdinalIgnoreCase)))
             return lhmId;
 
-        // If GPU uses ADLX/NVAPI in FanControl, map LHM GPU temp to the FanControl ADLX/NVAPI temp ID
         if (category is TempSensorCategory.GpuCore or TempSensorCategory.GpuHotspot or TempSensorCategory.GpuMemory)
         {
-            var match = _baseConfig.TempSensors.FirstOrDefault(t => t.Category == category);
+            var match = _optionalFcConfig.TempSensors.FirstOrDefault(t => t.Category == category);
             if (match != null) return match.FanControlId;
         }
         return lhmId;
@@ -213,9 +274,25 @@ public sealed class LhmHardwareBackend : IHardwareBackend
         lock (_sync)
         {
             if (_computer == null) return new TelemetrySnapshot();
-            _computer.Accept(_visitor);
 
-            var snap = new TelemetrySnapshot { TimestampUtc = DateTime.UtcNow };
+            // Strict poll throttle so no caller can ever hammer PawnIO/SuperIO faster than ~1.5 Hz
+            var now = DateTime.UtcNow;
+            if (_cachedSnap != null && (now - _lastPollUtc) < _minPollInterval)
+            {
+                return _cachedSnap;
+            }
+
+            var sw = Stopwatch.StartNew();
+            _computer.Accept(_visitor);
+            sw.Stop();
+            _lastPollUtc = now;
+
+            if (sw.ElapsedMilliseconds > 350)
+            {
+                _log.Warn("Hardware", $"硬件轮询耗时偏长: {sw.ElapsedMilliseconds}ms");
+            }
+
+            var snap = new TelemetrySnapshot { TimestampUtc = now };
 
             foreach (var f in _fans)
             {
@@ -240,7 +317,6 @@ public sealed class LhmHardwareBackend : IHardwareBackend
                 }
             }
 
-            // Pick best representative CPU temp (prefer CCDs Average / Tctl/Tdie / Package)
             var cpuTemps = _temps.Where(t => t.Category == TempSensorCategory.Cpu && t.CurrentTempC > 5).ToList();
             var primaryCpu = cpuTemps.FirstOrDefault(t => t.Name.Contains("CCDs Average", StringComparison.OrdinalIgnoreCase))
                           ?? cpuTemps.FirstOrDefault(t => t.Name.Contains("Tctl", StringComparison.OrdinalIgnoreCase))
@@ -275,67 +351,68 @@ public sealed class LhmHardwareBackend : IHardwareBackend
             snap.GpuThermalThrottle = snap.GpuTempC >= 86f || snap.GpuHotspotC >= 102f || _throttleSensors.Any(s =>
                 IsGpuHardware(s.Hardware.HardwareType) && (s.Value ?? 0f) > 0.5f);
 
+            _cachedSnap = snap;
             return snap;
         }
     }
 
     public Task SetFanSpeedAsync(string fanId, float percent, CancellationToken ct = default)
     {
-        lock (_sync)
-        {
-            var fan = _fans.FirstOrDefault(f => f.Id == fanId);
-            if (fan != null && fan.IsLocked) return Task.CompletedTask;
-
-            if (_controlSensors.TryGetValue(fanId, out var sensor) && sensor.Control != null)
-            {
-                float clamped = Math.Clamp(percent, sensor.Control.MinSoftwareValue, sensor.Control.MaxSoftwareValue);
-                sensor.Control.SetSoftware(clamped);
-                if (fan != null) fan.CurrentPercent = clamped;
-            }
-        }
-        return Task.CompletedTask;
+        return SetAllFanSpeedsAsync(new Dictionary<string, float> { [fanId] = percent }, ct);
     }
 
     public Task SetAllFanSpeedsAsync(IReadOnlyDictionary<string, float> commands, CancellationToken ct = default)
     {
-        lock (_sync)
+        return Task.Run(() =>
         {
-            foreach (var (fanId, pct) in commands)
+            var sw = Stopwatch.StartNew();
+            lock (_sync)
             {
-                var fan = _fans.FirstOrDefault(f => f.Id == fanId);
-                if (fan != null && fan.IsLocked) continue;
-
-                if (_controlSensors.TryGetValue(fanId, out var sensor) && sensor.Control != null)
+                foreach (var (fanId, pct) in commands)
                 {
-                    float clamped = Math.Clamp(pct, sensor.Control.MinSoftwareValue, sensor.Control.MaxSoftwareValue);
-                    sensor.Control.SetSoftware(clamped);
-                    if (fan != null) fan.CurrentPercent = clamped;
+                    var fan = _fans.FirstOrDefault(f => f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase));
+                    if (fan != null && (fan.IsLocked || fan.IsReadOnlyObservation)) continue;
+
+                    if (_controlSensors.TryGetValue(fanId, out var sensor) && sensor.Control != null)
+                    {
+                        try
+                        {
+                            float clamped = Math.Clamp(pct, sensor.Control.MinSoftwareValue, sensor.Control.MaxSoftwareValue);
+                            sensor.Control.SetSoftware(clamped);
+                            if (fan != null) fan.CurrentPercent = clamped;
+                        }
+                        catch (Exception ex)
+                        {
+                            _log.Warn("PWM", $"设置通道 [{fan?.Name ?? fanId}] 到 {pct:F0}% 失败: {ex.Message}");
+                        }
+                    }
                 }
             }
-        }
-        return Task.CompletedTask;
+            sw.Stop();
+            var summary = string.Join(", ", commands.Select(kv => $"{kv.Key.Split('/').Last()}={kv.Value:F0}%"));
+            _log.Info("PWM", $"下发转速 [{summary}] ({sw.ElapsedMilliseconds}ms)");
+        }, ct);
     }
 
     public Task RestoreDefaultsAsync()
     {
-        lock (_sync)
+        return Task.Run(() =>
         {
-            foreach (var sensor in _controlSensors.Values)
+            lock (_sync)
             {
-                try { sensor.Control?.SetDefault(); } catch { }
+                int restored = 0;
+                foreach (var sensor in _controlSensors.Values)
+                {
+                    try
+                    {
+                        sensor.Control?.SetDefault();
+                        restored++;
+                    }
+                    catch { }
+                }
+                _log.Info("PWM", $"已将 {restored} 个风扇控制通道归还默认控制");
             }
-        }
-        return Task.CompletedTask;
-    }
-
-    public float? ReadRpmByIdentifier(string? rpmSensorId)
-    {
-        lock (_sync)
-        {
-            if (string.IsNullOrEmpty(rpmSensorId)) return null;
-            if (_rpmSensors.TryGetValue(rpmSensorId, out var s)) return s.Value;
-            return null;
-        }
+        });
     }
 
     private static void CollectSensorsRecursive(IHardware hw, List<(IHardware, ISensor)> acc)

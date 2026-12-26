@@ -44,6 +44,7 @@ public sealed class FanControlChannel
     public string? LockReason { get; set; }
     public bool IsHidden { get; set; }
     public bool IsAvailable { get; set; } = true;
+    public bool IsReadOnlyObservation { get; set; }
     public bool ForceApply { get; set; }
     public bool RequiresCoDrive { get; set; }
     public float CurrentPercent { get; set; }

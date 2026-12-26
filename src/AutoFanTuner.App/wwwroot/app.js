@@ -1,4 +1,4 @@
-// AutoFan Tuner — Clean Visual-Flow UI Controller (Zero Emoji, Lucide Vector Icons)
+// AutoFan Tuner — Visual-Flow UI with Tactile Busy Buttons, Result Dialogs & Live Logs
 
 const rpcPending = new Map();
 let rpcSeq = 1;
@@ -17,6 +17,55 @@ function renderIcons() {
   }
 }
 
+/**
+ * Tactile async button runner:
+ * Visually depresses button + shows spinner while backend executes,
+ * releases cleanly when finished, and pops a clear Success / Error dialog.
+ */
+async function runButtonAction(btn, asyncFn, opts = {}) {
+  if (!btn || btn.classList.contains("is-busy")) return;
+  const origHtml = btn.innerHTML;
+  btn.classList.add("is-busy");
+  btn.disabled = true;
+  btn.innerHTML = `<i data-lucide="loader-2" class="spin"></i><span>${escapeHtml(opts.busyText || "执行中...")}</span>`;
+  renderIcons();
+
+  try {
+    const result = await asyncFn();
+    btn.classList.remove("is-busy");
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+    renderIcons();
+
+    if (opts.onSuccess) {
+      const msg = typeof opts.onSuccess === "function" ? opts.onSuccess(result) : opts.onSuccess;
+      if (msg) showResultDialog("ok", opts.successTitle || "执行成功", msg, false);
+    }
+    return result;
+  } catch (err) {
+    btn.classList.remove("is-busy");
+    btn.disabled = false;
+    btn.innerHTML = origHtml;
+    renderIcons();
+
+    showResultDialog("error", opts.errorTitle || "执行失败", err.message || "未知错误", true);
+    throw err;
+  }
+}
+
+function showResultDialog(kind, title, message, showLogBtn = false) {
+  const modal = document.getElementById("resultModal");
+  const iconWrap = document.getElementById("resultIconWrap");
+  const iconName = kind === "ok" ? "check-circle-2" : kind === "warn" ? "alert-triangle" : "x-circle";
+  iconWrap.className = `dialog-icon ${kind}`;
+  iconWrap.innerHTML = `<i data-lucide="${iconName}"></i>`;
+  document.getElementById("resultTitle").textContent = title;
+  document.getElementById("resultMessage").textContent = message;
+  document.getElementById("btnResultLogs").classList.toggle("hidden", !showLogBtn);
+  modal.classList.remove("hidden");
+  renderIcons();
+}
+
 const state = {
   step: 1,
   report: null,
@@ -32,7 +81,9 @@ const state = {
   ambientOffsetC: 0,
   rtcPeer: null,
   rtcPollTimer: null,
-  wsRelay: null
+  wsRelay: null,
+  logs: [],
+  errLogCount: 0
 };
 
 const liveChart = new window.LiveTelemetryChart(document.getElementById("liveTelemetryCanvas"));
@@ -60,6 +111,8 @@ window.chrome.webview.addEventListener("message", ev => {
 function handleBackendEvent(name, data) {
   if (name === "toast") {
     showToast(data.text, data.type || "info");
+  } else if (name === "logEntry") {
+    appendLogEntry(data);
   } else if (name === "liveTelemetry") {
     updateLiveHardware(data);
   } else if (name === "audioMeter") {
@@ -76,22 +129,66 @@ function handleBackendEvent(name, data) {
     setDot("dotStep3", "ok");
     setDot("dotStep4", "ok");
     document.getElementById("btnGoResults").classList.remove("hidden");
-    showToast("测算完成，已生成三档优化曲线", "ok");
     goStep(4);
     applyPresetUi("Balanced", false);
     renderOptimizationResult(state.currentOpt);
+    showResultDialog("ok", "测算完成", "已完成声学、散热与波动三阶段标定，并生成安静 / 均衡 / 性能三档最优曲线。", false);
   } else if (name === "calibrationAborted") {
     state.isCalibrating = false;
     setCalibratingUi(false);
     setDot("dotStep3", "warn");
     document.getElementById("calStatusMsg").textContent = data.reason;
-    showToast(data.reason, "error");
+    showResultDialog("warn", "测算已中止", data.reason, true);
   }
 }
 
 function setDot(id, cls) {
   const el = document.getElementById(id);
   if (el) el.className = "tl-dot " + (cls || "");
+}
+
+// ==================== Live Log Panel ====================
+function appendLogEntry(entry) {
+  state.logs.push(entry);
+  if (state.logs.length > 600) state.logs.shift();
+  if (entry.level === "ERROR") {
+    state.errLogCount++;
+    const badge = document.getElementById("logErrBadge");
+    badge.textContent = state.errLogCount;
+    badge.classList.remove("hidden");
+  }
+  const modal = document.getElementById("logModal");
+  if (!modal.classList.contains("hidden")) {
+    renderLogLine(entry);
+  }
+}
+
+function renderAllLogs() {
+  const body = document.getElementById("logListBody");
+  body.innerHTML = "";
+  state.logs.forEach(renderLogLine);
+  body.scrollTop = body.scrollHeight;
+}
+
+function renderLogLine(e) {
+  const body = document.getElementById("logListBody");
+  const div = document.createElement("div");
+  div.className = `log-line log-${e.level || "INFO"}`;
+  const ts = e.timestamp ? new Date(e.timestamp).toTimeString().slice(0, 8) : "";
+  div.textContent = e.formatted || `[${ts}] [${e.level}] [${e.category}] ${e.message}`;
+  body.appendChild(div);
+  body.scrollTop = body.scrollHeight;
+}
+
+async function openLogsModal() {
+  try {
+    const res = await rpc("getLogs");
+    state.logs = res.entries || state.logs;
+  } catch { }
+  state.errLogCount = 0;
+  document.getElementById("logErrBadge").classList.add("hidden");
+  document.getElementById("logModal").classList.remove("hidden");
+  renderAllLogs();
 }
 
 // ==================== Navigation ====================
@@ -112,7 +209,7 @@ document.querySelectorAll(".tl-step").forEach(btn => {
   btn.addEventListener("click", () => {
     const target = Number(btn.dataset.step);
     if (target === 4 && !state.profile) {
-      showToast("请先完成第 3 步测算", "info");
+      showResultDialog("warn", "尚无曲线数据", "请先在第 3 步完成一次全自动测算。", false);
       return;
     }
     goStep(target);
@@ -120,40 +217,34 @@ document.querySelectorAll(".tl-step").forEach(btn => {
 });
 
 // ==================== Step 1: Hardware ====================
-async function runSystemCheck(modeOverride = null) {
-  try {
-    const report = await rpc("systemCheck", modeOverride ? { mode: modeOverride } : {});
-    state.report = report;
+async function runSystemCheck() {
+  const report = await rpc("systemCheck", {});
+  state.report = report;
 
-    document.querySelectorAll("#backendSegment .seg-btn").forEach(b => {
-      b.classList.toggle("active", b.dataset.mode === report.activeBackend);
-    });
+  const chipAdmin = document.getElementById("chipAdmin");
+  document.getElementById("stAdmin").textContent = report.isAdmin ? "管理员" : "标准用户";
+  chipAdmin.className = "env-chip " + (report.isAdmin ? "ok" : "warn");
+  document.getElementById("btnAdmin").classList.toggle("hidden", report.isAdmin);
 
-    const chipAdmin = document.getElementById("chipAdmin");
-    document.getElementById("stAdmin").textContent = report.isAdmin ? "管理员" : "标准用户";
-    chipAdmin.className = "env-chip " + (report.isAdmin ? "ok" : "warn");
-    document.getElementById("btnAdmin").classList.toggle("hidden", report.isAdmin);
+  const chipPawn = document.getElementById("chipPawn");
+  document.getElementById("stPawn").textContent = report.pawnIoInstalled ? (report.pawnIoVersion || "已就绪") : "未安装";
+  chipPawn.className = "env-chip " + (report.pawnIoInstalled ? "ok" : "warn");
 
-    const chipPawn = document.getElementById("chipPawn");
-    document.getElementById("stPawn").textContent = report.pawnIoInstalled ? (report.pawnIoVersion || "已就绪") : "未安装";
-    chipPawn.className = "env-chip " + (report.pawnIoInstalled ? "ok" : "warn");
+  const chipFc = document.getElementById("chipFc");
+  document.getElementById("stFc").textContent = report.fanControlFound ? `v${report.fanControlVersion || "OK"}` : "未安装";
+  chipFc.className = "env-chip " + (report.fanControlFound ? "ok" : "warn");
 
-    const chipFc = document.getElementById("chipFc");
-    document.getElementById("stFc").textContent = report.fanControlFound ? `v${report.fanControlVersion || "OK"}` : "未检测到";
-    chipFc.className = "env-chip " + (report.fanControlFound ? "ok" : "warn");
+  document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
+  setDot("dotStep1", report.isAdmin ? "ok" : "warn");
 
-    document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
-    setDot("dotStep1", report.activeBackend === "Simulated" || report.isAdmin ? "ok" : "warn");
+  renderFanList(report.fans || []);
 
-    renderFanList(report.fans || []);
+  const sel = document.getElementById("wasapiSelect");
+  sel.innerHTML = (report.audioDevices || []).length
+    ? report.audioDevices.map(d => `<option value="${escapeHtml(d.id)}" ${d.isDefault ? "selected" : ""}>${escapeHtml(d.name)}</option>`).join("")
+    : `<option value="">未检测到本机麦克风</option>`;
 
-    const sel = document.getElementById("wasapiSelect");
-    sel.innerHTML = (report.audioDevices || []).length
-      ? report.audioDevices.map(d => `<option value="${escapeHtml(d.id)}" ${d.isDefault ? "selected" : ""}>${escapeHtml(d.name)}</option>`).join("")
-      : `<option value="">未检测到本机麦克风</option>`;
-  } catch (err) {
-    showToast("硬件检测失败：" + err.message, "error");
-  }
+  return report;
 }
 
 function renderFanList(fans) {
@@ -161,7 +252,7 @@ function renderFanList(fans) {
   document.getElementById("fanCountText").textContent = `${visible.length} 组通道`;
   const host = document.getElementById("fanList");
   if (visible.length === 0) {
-    host.innerHTML = `<div class="connect-box empty-state"><i data-lucide="fan"></i><strong>未发现可用风扇</strong></div>`;
+    host.innerHTML = `<div class="connect-box empty-state"><i data-lucide="shield-alert"></i><strong>未扫描到风扇，请点击左下角「管理员重启」</strong></div>`;
     renderIcons();
     return;
   }
@@ -170,6 +261,8 @@ function renderFanList(fans) {
     const iconName = f.role === "Pump" ? "droplets" : f.role === "GpuFan" ? "monitor" : "fan";
     const roleLabel = f.role === "Pump" ? "水泵" : f.role === "GpuFan" ? "显卡" : "风扇";
     const roleCls = f.role === "Pump" ? "warn" : f.role === "GpuFan" ? "info" : "ok";
+    const stateLabel = f.isLocked ? "锁定保护" : (f.isReadOnlyObservation ? "只读观测" : "参与调优");
+    const stateIcon = f.isLocked ? "lock" : (f.isReadOnlyObservation ? "eye" : "check");
 
     return `
       <div class="fan-card ${f.isLocked ? "locked" : ""}" data-fan-id="${escapeHtml(f.id)}">
@@ -190,8 +283,8 @@ function renderFanList(fans) {
         </div>
         <div class="fan-foot">
           <span class="status-pill ${f.isLocked ? "warn" : "ok"}">
-            <i data-lucide="${f.isLocked ? "lock" : "check"}"></i>
-            <span>${f.isLocked ? "锁定保护" : "参与调优"}</span>
+            <i data-lucide="${stateIcon}"></i>
+            <span>${stateLabel}</span>
           </span>
           <button class="btn btn-sm ${f.isLocked ? "btn-warn" : "btn-ghost"} btn-toggle-lock"
                   data-id="${escapeHtml(f.id)}" data-locked="${f.isLocked}">
@@ -205,13 +298,20 @@ function renderFanList(fans) {
   renderIcons();
 
   host.querySelectorAll(".btn-toggle-lock").forEach(btn => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const id = btn.dataset.id;
       const nextLock = btn.dataset.locked !== "true";
-      await rpc("setFanLocked", { fanId: id, isLocked: nextLock });
-      const fan = state.report.fans.find(x => x.id === id);
-      if (fan) fan.isLocked = nextLock;
-      renderFanList(state.report.fans);
+      runButtonAction(btn, async () => {
+        const res = await rpc("setFanLocked", { fanId: id, isLocked: nextLock });
+        const fan = state.report.fans.find(x => x.id === id);
+        if (fan) fan.isLocked = nextLock;
+        renderFanList(state.report.fans);
+        return res;
+      }, {
+        busyText: "更新中",
+        successTitle: nextLock ? "已锁定保护" : "已解锁通道",
+        onSuccess: res => `[${res.name}] ${nextLock ? "将保持原状态，不参与调速扫频。" : "已加入全自动调优。"}`
+      }).catch(() => {});
     });
   });
 }
@@ -231,20 +331,7 @@ function updateLiveHardware(data) {
       if (pctEl) pctEl.textContent = `${Math.round(f.currentPercent || 0)}%`;
     }
   });
-
-  if (state.report?.activeBackend === "Simulated") {
-    updateAudioMeter({
-      dbfsA: s.audioDbfsA,
-      peakFrequencyHz: s.audioPeakHz,
-      tonalityProminenceDb: s.audioTonalityDb,
-      source: "内置仿真声源"
-    });
-  }
 }
-
-document.querySelectorAll("#backendSegment .seg-btn").forEach(btn => {
-  btn.addEventListener("click", () => runSystemCheck(btn.dataset.mode));
-});
 
 // ==================== Step 2: Audio & WebRTC PC Peer ====================
 document.querySelectorAll(".source-card").forEach(btn => {
@@ -272,21 +359,24 @@ function setAudioPill(icon, text, cls) {
   renderIcons();
 }
 
-document.getElementById("btnStartWasapi").addEventListener("click", async () => {
-  try {
+document.getElementById("btnStartWasapi").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
     stopWebRtcSession();
     const deviceId = document.getElementById("wasapiSelect").value;
     const res = await rpc("selectAudio", { mode: "wasapi", deviceId });
     setAudioPill("mic", res.sourceName, "ok");
     setDot("dotStep2", "ok");
-    showToast("本机麦克风已开启", "ok");
-  } catch (err) {
-    showToast("开启失败：" + err.message, "error");
-  }
+    return res;
+  }, {
+    busyText: "开启中",
+    successTitle: "麦克风已开启",
+    errorTitle: "开启麦克风失败",
+    onSuccess: res => `已连接：${res.sourceName}`
+  }).catch(() => {});
 });
 
-document.getElementById("btnStartLan").addEventListener("click", async () => {
-  try {
+document.getElementById("btnStartLan").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
     stopWebRtcSession();
     const res = await rpc("selectAudio", { mode: "mobile-lan" });
     document.getElementById("lanQrContainer").innerHTML = res.qrSvg;
@@ -296,30 +386,36 @@ document.getElementById("btnStartLan").addEventListener("click", async () => {
     certLink.href = res.certUrl;
     certLink.classList.remove("hidden");
     setAudioPill("wifi", "等待扫码", "info");
-    showToast("本地 HTTPS 已启动", "ok");
-  } catch (err) {
-    showToast("启动失败：" + err.message, "error");
-  }
+    return res;
+  }, {
+    busyText: "启动中",
+    successTitle: "本地 HTTPS 已启动",
+    errorTitle: "启动失败",
+    onSuccess: res => `请使用手机扫描二维码访问：${res.url}`
+  }).catch(() => {});
 });
 
-document.getElementById("btnConnectCloud").addEventListener("click", async () => {
-  const relayUrl = document.getElementById("cloudRelayInput").value.trim().replace(/\/+$/, "");
-  if (!relayUrl || !relayUrl.startsWith("https://")) {
-    showToast("请输入有效的 https:// 服务地址", "error");
-    return;
-  }
-  localStorage.setItem("autofan_relay_url", relayUrl);
+document.getElementById("btnConnectCloud").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
+    const relayUrl = document.getElementById("cloudRelayInput").value.trim().replace(/\/+$/, "");
+    if (!relayUrl || !relayUrl.startsWith("https://")) {
+      throw new Error("请输入有效的 https:// 服务地址。");
+    }
+    localStorage.setItem("autofan_relay_url", relayUrl);
 
-  try {
     stopWebRtcSession();
     const res = await rpc("selectAudio", { mode: "mobile-cloud", relayUrl });
     document.getElementById("cloudQrContainer").innerHTML = res.qrSvg;
     document.getElementById("cloudRoomCode").textContent = res.roomId;
     document.getElementById("cloudQrUrl").textContent = res.url;
     await startPcWebRtcPeer(relayUrl, res.roomId);
-  } catch (err) {
-    showToast("生成扫码失败：" + err.message, "error");
-  }
+    return res;
+  }, {
+    busyText: "生成中",
+    successTitle: "扫码会话已就绪",
+    errorTitle: "生成扫码失败",
+    onSuccess: res => `房间号 ${res.roomId} 已建立，请用手机扫码并授权麦克风。`
+  }).catch(() => {});
 });
 
 async function startPcWebRtcPeer(relayUrl, roomId) {
@@ -337,7 +433,7 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
     statusEl.style.color = "#34d399";
     setAudioPill("smartphone", "手机 P2P 直连", "ok");
     setDot("dotStep2", "ok");
-    showToast("手机已直连电脑", "ok");
+    showToast("手机已通过 WebRTC 直连电脑", "ok");
   };
   dc.onmessage = ev => handleIncomingMobilePacket(ev.data, "WebRTC P2P");
 
@@ -352,18 +448,16 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
     };
   });
 
-  try {
-    await fetch(`${relayUrl}/api/signal?room=${encodeURIComponent(roomId)}&role=pc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sdp: pc.localDescription })
-    });
-    statusEl.textContent = "等待扫码";
-  } catch {
+  const postResp = await fetch(`${relayUrl}/api/signal?room=${encodeURIComponent(roomId)}&role=pc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sdp: pc.localDescription })
+  });
+  if (!postResp.ok) {
     statusEl.textContent = "信令不可达";
-    statusEl.style.color = "#fbbf24";
-    return;
+    throw new Error(`信令服务器返回 HTTP ${postResp.status}`);
   }
+  statusEl.textContent = "等待扫码";
 
   try {
     const wsUrl = relayUrl.replace(/^https:/, "wss:") + `/ws?room=${encodeURIComponent(roomId)}&role=pc`;
@@ -417,23 +511,25 @@ function updateAudioMeter(sample) {
   }
 }
 
-document.getElementById("btnPreflight").addEventListener("click", async () => {
-  const badge = document.getElementById("preflightBadge");
-  badge.className = "status-pill info";
-  badge.innerHTML = `<i data-lucide="loader-2"></i><span>检测中</span>`;
-  badge.classList.remove("hidden");
-  renderIcons();
-
-  try {
+document.getElementById("btnPreflight").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
     const res = await rpc("preflightAudio");
+    const badge = document.getElementById("preflightBadge");
     badge.className = "status-pill " + (res.passed ? "ok" : "warn");
-    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 (+${res.stepDeltaDb} dBA)` : `变化偏弱 (+${res.stepDeltaDb} dBA)`}</span>`;
+    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 (+${res.stepDeltaDb} dBA)` : `偏弱 (+${res.stepDeltaDb} dBA)`}</span>`;
+    badge.classList.remove("hidden");
     renderIcons();
-  } catch (err) {
-    badge.className = "status-pill danger";
-    badge.innerHTML = `<i data-lucide="x-circle"></i><span>${escapeHtml(err.message)}</span>`;
-    renderIcons();
-  }
+    if (!res.passed) {
+      showResultDialog("warn", "收音校验变化偏弱", res.message, true);
+      return null;
+    }
+    return res;
+  }, {
+    busyText: "校验中(5秒)...",
+    successTitle: "收音校验通过",
+    errorTitle: "收音校验失败",
+    onSuccess: res => res ? res.message : null
+  }).catch(() => {});
 });
 
 // ==================== Step 3: Calibration ====================
@@ -445,25 +541,34 @@ document.querySelectorAll("#speedSegment .seg-btn").forEach(btn => {
   });
 });
 
-document.getElementById("btnStartCal").addEventListener("click", async () => {
-  try {
+document.getElementById("btnStartCal").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
     liveChart.reset();
+    const res = await rpc("startCalibration", { speedMode: state.speedMode });
     state.isCalibrating = true;
     setCalibratingUi(true);
     setPipelineStage(1);
     setDot("dotStep3", "active");
-    await rpc("startCalibration", { speedMode: state.speedMode });
-  } catch (err) {
-    state.isCalibrating = false;
-    setCalibratingUi(false);
-    showToast("启动失败：" + err.message, "error");
-  }
+    return res;
+  }, {
+    busyText: "启动中...",
+    errorTitle: "无法开始测算"
+  }).catch(() => {});
 });
 
-document.getElementById("btnEmergencyStop").addEventListener("click", () => rpc("stopCalibration"));
-document.getElementById("btnMarkAnnoyed").addEventListener("click", () => {
-  rpc("markAnnoyed");
-  showToast("已记录听感拐点", "ok");
+document.getElementById("btnEmergencyStop").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, () => rpc("stopCalibration"), {
+    busyText: "停止中...",
+    errorTitle: "急停失败"
+  }).catch(() => {});
+});
+
+document.getElementById("btnMarkAnnoyed").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, () => rpc("markAnnoyed"), {
+    busyText: "记录中",
+    successTitle: "已记录听感拐点",
+    onSuccess: "算法将优先避免该风扇超过当前转速区间。"
+  }).catch(() => {});
 });
 
 function setCalibratingUi(running) {
@@ -605,7 +710,7 @@ function renderOptimizationResult(opt) {
           <div class="plan-item-name">${escapeHtml(p.fanName)}</div>
           <div class="plan-item-sub">${escapeHtml(sub)}</div>
         </div>
-        ${hasAvoid ? `<span class="avoid-dot" title="已启用共振避让"></span>` : ""}
+        ${hasAvoid ? `<span class="avoid-dot" title="共振避让"></span>` : ""}
       </div>`;
   }).join("");
 
@@ -649,29 +754,31 @@ function renderSelectedPlanDetail(plan) {
   curveChart.render(plan);
 }
 
-document.getElementById("btnExportFc").addEventListener("click", async () => {
-  try {
+document.getElementById("btnExportFc").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
     const activatePreset = document.getElementById("activatePresetSelect").value;
-    const res = await rpc("exportFanControl", {
+    return await rpc("exportFanControl", {
       ambientTempOffsetC: state.ambientOffsetC,
       includeCustom: state.activePreset === "Custom",
       noiseTolerance: state.noiseTol,
       tempThrottleTolerance: state.tempTol,
       activatePreset
     });
-    showToast(res.message, "ok");
-  } catch (err) {
-    showToast("导出失败：" + err.message, "error");
-  }
+  }, {
+    busyText: "导出中...",
+    successTitle: "导出成功",
+    errorTitle: "导出失败",
+    onSuccess: res => res.message
+  }).catch(() => {});
 });
 
-document.getElementById("btnRestoreBackup").addEventListener("click", async () => {
-  try {
-    const res = await rpc("restoreBackup");
-    showToast("已还原原配置：" + res.backupPath, "ok");
-  } catch (err) {
-    showToast(err.message, "error");
-  }
+document.getElementById("btnRestoreBackup").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, () => rpc("restoreBackup"), {
+    busyText: "还原中",
+    successTitle: "备份已还原",
+    errorTitle: "还原失败",
+    onSuccess: res => `已恢复配置文件：${res.backupPath}`
+  }).catch(() => {});
 });
 
 document.getElementById("btnOpenTable").addEventListener("click", () => {
@@ -696,13 +803,44 @@ document.getElementById("btnOpenTable").addEventListener("click", () => {
   document.getElementById("tableModal").classList.remove("hidden");
 });
 
-document.getElementById("btnCloseModal").addEventListener("click", () => {
-  document.getElementById("tableModal").classList.add("hidden");
+// ==================== Wire Buttons & Modals ====================
+document.getElementById("btnRescan").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, runSystemCheck, {
+    busyText: "扫描中...",
+    successTitle: "硬件扫描完成",
+    errorTitle: "扫描失败",
+    onSuccess: r => `发现 ${r.fans.filter(f => !f.isHidden).length} 组可用风扇通道、${r.tempSensors.length} 个温度传感器。`
+  }).catch(() => {});
 });
 
-// ==================== Wire Navigation & Boot ====================
-document.getElementById("btnAdmin").addEventListener("click", () => rpc("relaunchAsAdmin"));
-document.getElementById("btnRescan").addEventListener("click", () => runSystemCheck(state.report?.activeBackend));
+document.getElementById("btnAdmin").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, () => rpc("relaunchAsAdmin"), {
+    busyText: "重启中",
+    errorTitle: "提权失败"
+  }).catch(() => {});
+});
+
+document.getElementById("btnOpenLogs").addEventListener("click", openLogsModal);
+document.getElementById("btnCloseLogs").addEventListener("click", () => document.getElementById("logModal").classList.add("hidden"));
+document.getElementById("btnClearLogs").addEventListener("click", async () => {
+  await rpc("clearLogs");
+  state.logs = [];
+  renderAllLogs();
+});
+document.getElementById("btnOpenLogDir").addEventListener("click", () => rpc("openLogFolder"));
+document.getElementById("btnCopyLogs").addEventListener("click", async () => {
+  const txt = state.logs.map(l => l.formatted || `[${l.level}] ${l.message}`).join("\n");
+  await navigator.clipboard.writeText(txt);
+  showToast("日志已复制到剪贴板", "ok");
+});
+
+document.getElementById("btnResultOk").addEventListener("click", () => document.getElementById("resultModal").classList.add("hidden"));
+document.getElementById("btnResultLogs").addEventListener("click", () => {
+  document.getElementById("resultModal").classList.add("hidden");
+  openLogsModal();
+});
+document.getElementById("btnCloseModal").addEventListener("click", () => document.getElementById("tableModal").classList.add("hidden"));
+
 document.getElementById("btnNextTo2").addEventListener("click", () => goStep(2));
 document.getElementById("btnBackTo1").addEventListener("click", () => goStep(1));
 document.getElementById("btnNextTo3").addEventListener("click", () => goStep(3));
@@ -725,7 +863,7 @@ function showToast(text, type = "info") {
   el.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(text)}</span>`;
   host.appendChild(el);
   renderIcons();
-  setTimeout(() => el.remove(), 4200);
+  setTimeout(() => el.remove(), 4000);
 }
 
 function escapeHtml(s) {
@@ -742,7 +880,12 @@ window.addEventListener("resize", () => {
   const savedRelay = localStorage.getItem("autofan_relay_url");
   if (savedRelay) document.getElementById("cloudRelayInput").value = savedRelay;
 
-  await runSystemCheck();
+  try {
+    await runSystemCheck();
+  } catch (err) {
+    showResultDialog("error", "初始化扫描失败", err.message, true);
+  }
+
   try {
     const saved = await rpc("getSavedProfile");
     if (saved && saved.hasProfile) {

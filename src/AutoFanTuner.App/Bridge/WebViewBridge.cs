@@ -8,6 +8,7 @@ using AutoFanTuner.Core.Audio;
 using AutoFanTuner.Core.Calibration;
 using AutoFanTuner.Core.FanControl;
 using AutoFanTuner.Core.Hardware;
+using AutoFanTuner.Core.Logging;
 using AutoFanTuner.Core.Models;
 using AutoFanTuner.Core.Optimization;
 using AutoFanTuner.Core.Stress;
@@ -26,6 +27,7 @@ public sealed class WebViewBridge : IDisposable
     private readonly CoreWebView2 _webView;
     private readonly Dispatcher _dispatcher;
     private readonly string _wwwroot;
+    private readonly AppLogger _log = AppLogger.Shared;
 
     private IHardwareBackend? _backend;
     private FanControlInstallation _fcInstall = new();
@@ -44,10 +46,11 @@ public sealed class WebViewBridge : IDisposable
     private CancellationTokenSource? _calCts;
     private CalibrationProfile? _currentProfile;
     private string? _lastBackupPath;
+    private bool _pausedFanControlForCalibration;
 
     private Timer? _livePollTimer;
-    private bool _isCalibrating;
-    private ControlBackendMode _selectedMode = ControlBackendMode.CoDriveFanControl;
+    private int _pollingBusy;
+    private volatile bool _isCalibrating;
 
     public WebViewBridge(CoreWebView2 webView, Dispatcher dispatcher, string wwwroot)
     {
@@ -55,15 +58,19 @@ public sealed class WebViewBridge : IDisposable
         _dispatcher = dispatcher;
         _wwwroot = wwwroot;
 
+        _log.EntryLogged += OnLogEntry;
+        _log.Info("App", $"AutoFan Tuner 启动 (日志路径: {_log.CurrentLogFile})");
+
         _currentProfile = ProfileStorage.LoadLatestProfile();
         _mobileAudio.SampleReceived += OnAudioSample;
         _mobileAudio.UserAnnoyanceMarked += () =>
         {
             _activeOrchestrator?.RecordUserAnnoyanceMark();
-            PushEvent("toast", new { type = "info", text = "已记录手机端主观噪音锚点（开始觉得吵的转速）" });
+            PushEvent("toast", new { type = "info", text = "已记录手机端听感拐点" });
         };
 
-        _livePollTimer = new Timer(_ => PollLiveTelemetry(), null, 1200, 900);
+        // Non-reentrant 1500ms live telemetry poller (completely paused during calibration)
+        _livePollTimer = new Timer(_ => PollLiveTelemetry(), null, 1800, 1500);
     }
 
     public void HandleWebMessage(string rawJson)
@@ -71,23 +78,29 @@ public sealed class WebViewBridge : IDisposable
         _ = Task.Run(async () =>
         {
             string? reqId = null;
+            string action = "";
             try
             {
                 using var doc = JsonDocument.Parse(rawJson);
                 var root = doc.RootElement;
                 reqId = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-                var action = root.GetProperty("action").GetString() ?? "";
+                action = root.GetProperty("action").GetString() ?? "";
                 var payload = root.TryGetProperty("payload", out var pEl) ? pEl : default;
+
+                if (action != "pushMobileAudio")
+                {
+                    _log.Info("RPC", $"收到操作: {action}");
+                }
 
                 object? result = action switch
                 {
-                    "systemCheck" => await HandleSystemCheckAsync(payload),
+                    "systemCheck" => await HandleSystemCheckAsync(),
                     "relaunchAsAdmin" => HandleRelaunchAsAdmin(),
                     "setFanLocked" => HandleSetFanLocked(payload),
                     "selectAudio" => await HandleSelectAudioAsync(payload),
                     "pushMobileAudio" => HandlePushMobileAudio(payload),
                     "preflightAudio" => await HandlePreflightAudioAsync(),
-                    "startCalibration" => HandleStartCalibration(payload),
+                    "startCalibration" => await HandleStartCalibrationAsync(payload),
                     "stopCalibration" => HandleStopCalibration(),
                     "markAnnoyed" => HandleMarkAnnoyed(),
                     "getSavedProfile" => GetSavedProfileSummary(),
@@ -95,8 +108,10 @@ public sealed class WebViewBridge : IDisposable
                     "exportFanControl" => HandleExportFanControl(payload),
                     "restoreBackup" => HandleRestoreBackup(),
                     "openFolder" => HandleOpenFolder(payload),
-                    "generateQr" => HandleGenerateQr(payload),
-                    _ => throw new InvalidOperationException($"Unknown action: {action}")
+                    "getLogs" => HandleGetLogs(),
+                    "clearLogs" => HandleClearLogs(),
+                    "openLogFolder" => HandleOpenLogFolder(),
+                    _ => throw new InvalidOperationException($"未知操作: {action}")
                 };
 
                 if (reqId != null)
@@ -106,6 +121,7 @@ public sealed class WebViewBridge : IDisposable
             }
             catch (Exception ex)
             {
+                _log.Error("RPC", $"操作 [{action}] 执行失败", ex);
                 if (reqId != null)
                     SendResponse(reqId, ok: false, data: null, error: ex.Message);
                 else
@@ -114,7 +130,7 @@ public sealed class WebViewBridge : IDisposable
         });
     }
 
-    private async Task<SystemCheckReport> HandleSystemCheckAsync(JsonElement payload)
+    private async Task<SystemCheckReport> HandleSystemCheckAsync()
     {
         bool isAdmin = FanControlDiscovery.IsAdministrator();
         var (pawnInstalled, pawnVer) = FanControlDiscovery.DetectPawnIo();
@@ -123,48 +139,31 @@ public sealed class WebViewBridge : IDisposable
             ? FanControlDiscovery.ParseConfig(_fcInstall.ActiveConfigPath)
             : null;
 
-        ControlBackendMode? requestedMode = null;
-        if (payload.ValueKind == JsonValueKind.Object &&
-            payload.TryGetProperty("mode", out var modeEl) &&
-            Enum.TryParse<ControlBackendMode>(modeEl.GetString(), true, out var parsedMode))
-        {
-            requestedMode = parsedMode;
-        }
-
-        bool hasCoDriveOnlyFans = _fcBaseConfig?.Controls.Any(c => !c.IsHidden && c.RequiresCoDrive) == true;
-        var recommended = (_fcInstall.Found && _fcBaseConfig != null && hasCoDriveOnlyFans)
-            ? ControlBackendMode.CoDriveFanControl
-            : (isAdmin ? ControlBackendMode.DirectLhm : ControlBackendMode.Simulated);
-
-        if (requestedMode.HasValue)
-            _selectedMode = requestedMode.Value;
-        else
-            _selectedMode = isAdmin ? recommended : (_fcInstall.Found && _fcBaseConfig != null ? ControlBackendMode.CoDriveFanControl : ControlBackendMode.Simulated);
+        _log.Info("Check", $"环境体检: Admin={isAdmin}, PawnIO={pawnInstalled}({pawnVer}), FanControl={_fcInstall.Found}(v{_fcInstall.Version}, Running={_fcInstall.IsRunning}), ExistingConfig={_fcBaseConfig != null}");
 
         var warnings = new List<string>();
-        if (!isAdmin && _selectedMode != ControlBackendMode.Simulated)
-        {
-            warnings.Add("当前未以管理员权限运行：读取主板/CPU 底层传感器或直驱风扇需要管理员权限，建议点击右上角「以管理员身份重启」；或者先切换「仿真体验模式」预览全部功能。");
-        }
-        if (!pawnInstalled && _selectedMode != ControlBackendMode.Simulated)
-        {
-            warnings.Add("未检测到 PawnIO 驱动：读取主板传感器和风扇转速需要 PawnIO（新版 FanControl 自带，也可通过 winget install namazso.PawnIO 安装）。");
-        }
-        if (hasCoDriveOnlyFans)
-        {
-            warnings.Add("检测到 FanControl 配置中含有 ADLX/NVAPI 独立显卡控制通道（如 AMD RX 9070 XT），已自动推荐「FanControl 协同驱动模式」以确保 100% 精准调速。");
-        }
+        if (!isAdmin)
+            warnings.Add("当前未以管理员权限运行，请点击左下角「管理员重启」以解锁完整主板传感器读取与风扇调速。");
+        if (!pawnInstalled)
+            warnings.Add("未检测到 PawnIO 驱动，请先安装新版 FanControl 或 PawnIO。");
 
-        // Probe D3D11 GPU heater
         bool gpuReady = _gpuStress.ProbeDevice(out var gpuMsg);
-        if (!gpuReady && _selectedMode != ControlBackendMode.Simulated)
+        _log.Info("Check", $"GPU D3D11 发热源探针: Ready={gpuReady} ({gpuMsg})");
+        if (!gpuReady) warnings.Add($"GPU 发热源异常：{gpuMsg}");
+
+        // Always use direct LHM+PawnIO hardware discovery (100% out-of-the-box even without any existing userConfig.json!).
+        // Existing FanControl config is used strictly as optional naming/export template.
+        if (_backend != null)
         {
-            warnings.Add($"GPU 内置发热源提示：{gpuMsg}");
+            _backend.Dispose();
+            _backend = null;
         }
 
-        await InitializeBackendAsync(_selectedMode, warnings);
+        _backend = new LhmHardwareBackend(_fcBaseConfig, _log);
+        await _backend.InitializeAsync();
+        _backend.SampleTelemetry();
 
-        var report = new SystemCheckReport
+        return new SystemCheckReport
         {
             IsAdmin = isAdmin,
             PawnIoInstalled = pawnInstalled,
@@ -175,58 +174,20 @@ public sealed class WebViewBridge : IDisposable
             FanControlConfigPath = _fcInstall.ActiveConfigPath,
             FanControlVersion = _fcInstall.Version,
             FanControlRunning = _fcInstall.IsRunning,
-            RecommendedBackend = recommended,
-            ActiveBackend = _backend?.Mode ?? ControlBackendMode.Simulated,
-            Fans = _backend?.GetFans().ToList() ?? new List<FanControlChannel>(),
-            TempSensors = _backend?.GetTempSensors().ToList() ?? new List<TempSensorInfo>(),
+            RecommendedBackend = ControlBackendMode.DirectLhm,
+            ActiveBackend = ControlBackendMode.DirectLhm,
+            Fans = _backend.GetFans().ToList(),
+            TempSensors = _backend.GetTempSensors().ToList(),
             AudioDevices = WasapiAudioSource.ListCaptureDevices(),
             Warnings = warnings
         };
-
-        return report;
-    }
-
-    private async Task InitializeBackendAsync(ControlBackendMode mode, List<string> warnings)
-    {
-        if (_backend != null)
-        {
-            _backend.Dispose();
-            _backend = null;
-        }
-
-        try
-        {
-            if (mode == ControlBackendMode.Simulated)
-            {
-                _backend = new SimulatedHardwareBackend(timeScale: 3.5);
-            }
-            else if (mode == ControlBackendMode.CoDriveFanControl && _fcInstall.Found && _fcBaseConfig != null)
-            {
-                _backend = new FanControlCoDriveBackend(_fcInstall, _fcBaseConfig);
-            }
-            else
-            {
-                _backend = new LhmHardwareBackend(_fcBaseConfig);
-            }
-
-            await _backend.InitializeAsync();
-            // Do one initial telemetry read so live RPM/Temps populate immediately
-            _backend.SampleTelemetry();
-        }
-        catch (Exception ex)
-        {
-            warnings.Add($"硬件后端 ({mode}) 初始化受限：{ex.Message}，已回退到仿真体验模式供预览。");
-            _backend?.Dispose();
-            _backend = new SimulatedHardwareBackend(timeScale: 3.5);
-            await _backend.InitializeAsync();
-            _backend.SampleTelemetry();
-        }
     }
 
     private object HandleRelaunchAsAdmin()
     {
         var exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) throw new InvalidOperationException("无法获取当前程序路径。");
+        _log.Info("App", "正在以管理员权限重启...");
         Process.Start(new ProcessStartInfo
         {
             FileName = exe,
@@ -246,8 +207,9 @@ public sealed class WebViewBridge : IDisposable
         {
             fan.IsLocked = locked;
             fan.LockReason = locked ? "用户手动锁定保护" : null;
+            _log.Info("Hardware", $"通道 [{fan.Name}] 锁定状态更新为: {locked}");
         }
-        return new { fanId, isLocked = locked };
+        return new { fanId, isLocked = locked, name = fan?.Name ?? fanId };
     }
 
     private async Task<object> HandleSelectAudioAsync(JsonElement payload)
@@ -270,6 +232,7 @@ public sealed class WebViewBridge : IDisposable
             src.SampleReceived += OnAudioSample;
             await src.StartAsync();
             _activeAudio = src;
+            _log.Info("Audio", $"已开启本机 WASAPI 麦克风: {src.SourceName}");
             return new { mode, sourceName = src.SourceName, connected = src.IsConnected };
         }
 
@@ -283,13 +246,13 @@ public sealed class WebViewBridge : IDisposable
             }
             _localHttps.Start(18443);
             _activeAudio = _mobileAudio;
+            _log.Info("Audio", $"本地局域网 HTTPS 服务已启动: {_localHttps.BaseUrl}");
             return new
             {
                 mode,
                 url = _localHttps.BaseUrl,
                 certUrl = $"{_localHttps.BaseUrl}/cert.crt",
                 qrSvg = LocalHttpsServer.GenerateQrSvg(_localHttps.BaseUrl),
-                certQrSvg = LocalHttpsServer.GenerateQrSvg($"{_localHttps.BaseUrl}/cert.crt"),
                 lanIp = _localHttps.LanIp
             };
         }
@@ -309,13 +272,15 @@ public sealed class WebViewBridge : IDisposable
             {
                 fullUrl = $"{relayUrl}/?room={roomId}";
                 qrSvg = LocalHttpsServer.GenerateQrSvg(fullUrl);
+                _log.Info("Audio", $"已生成手机扫码会话: Room={roomId}, Url={fullUrl}");
             }
 
             return new { mode, roomId, url = fullUrl, qrSvg };
         }
 
         _localHttps?.Stop();
-        return new { mode = "none", sourceName = "无麦经验估算模式", connected = false };
+        _log.Info("Audio", "已切换为无麦克风转速估算模式");
+        return new { mode = "none", sourceName = "无麦克风估算", connected = false };
     }
 
     private object HandlePushMobileAudio(JsonElement payload)
@@ -332,43 +297,49 @@ public sealed class WebViewBridge : IDisposable
         double tonality = payload.TryGetProperty("tonalityDb", out var t) ? t.GetDouble() : 0;
         string? transport = payload.TryGetProperty("transport", out var tr) ? tr.GetString() : "WebRTC";
 
-        _mobileAudio.PushSample(dbfsA, raw, peakHz, tonality, $"手机麦克风 ({transport})");
+        _mobileAudio.PushSample(dbfsA, raw, peakHz, tonality, $"手机 ({transport})");
         return new { ok = true };
     }
 
     private async Task<PreflightAudioResult> HandlePreflightAudioAsync()
     {
-        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
-        bool fastSim = _backend.Mode == ControlBackendMode.Simulated;
-        var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, fastSimulationTiming: fastSim);
-        return await orch.RunPreflightAudioCheckAsync(CancellationToken.None);
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化，请先在第 1 步完成扫描。");
+        if (!FanControlDiscovery.IsAdministrator())
+            throw new InvalidOperationException("请先点击左下角「管理员重启」，才能下发风扇转速执行收音校验。");
+
+        bool pausedFc = await PauseFanControlIfRunningAsync();
+        try
+        {
+            var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+            return await orch.RunPreflightAudioCheckAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (pausedFc) ResumeFanControlIfPaused();
+        }
     }
 
-    private object HandleStartCalibration(JsonElement payload)
+    private async Task<object> HandleStartCalibrationAsync(JsonElement payload)
     {
-        if (_isCalibrating) throw new InvalidOperationException("当前正在进行标定，请先等待完成或点击急停。");
+        if (_isCalibrating) throw new InvalidOperationException("当前正在进行测算，请等待完成或点击急停。");
         if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        if (!FanControlDiscovery.IsAdministrator())
+            throw new InvalidOperationException("真实硬件控速与测算需要管理员权限，请先点击左下角「管理员重启」。");
 
         var speedStr = payload.TryGetProperty("speedMode", out var sEl) ? sEl.GetString() : "Standard";
         var speedMode = Enum.TryParse<CalibrationSpeedMode>(speedStr, true, out var parsed)
             ? parsed
             : CalibrationSpeedMode.Standard;
 
-        // If using DirectLhm while FanControl is running, safely close FanControl first to avoid fighting over SuperIO PWM
-        if (_backend.Mode == ControlBackendMode.DirectLhm && _fcInstall.Found && _fcInstall.IsRunning && !string.IsNullOrEmpty(_fcInstall.ExePath))
-        {
-            if (!string.IsNullOrEmpty(_fcInstall.ActiveConfigPath))
-                _lastBackupPath = FanControlDiscovery.BackupConfig(_fcInstall.ActiveConfigPath);
-            FanControlDiscovery.ExitFanControlCli(_fcInstall.ExePath);
-            Thread.Sleep(800);
-        }
+        // Pause running FanControl ONCE before calibration so ONLY AutoFanTuner touches PawnIO/SuperIO!
+        // This completely eliminates dual-process kernel contention, ADLX crashes, and PC freeze!
+        _pausedFanControlForCalibration = await PauseFanControlIfRunningAsync();
 
         _isCalibrating = true;
         _calCts = new CancellationTokenSource();
         var ct = _calCts.Token;
 
-        bool fastSim = _backend.Mode == ControlBackendMode.Simulated;
-        _activeOrchestrator = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, fastSimulationTiming: fastSim);
+        _activeOrchestrator = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
         _activeOrchestrator.ProgressUpdated += ev => PushEvent("calibrationProgress", ev);
 
         _ = Task.Run(async () =>
@@ -388,11 +359,13 @@ public sealed class WebViewBridge : IDisposable
             }
             catch (OperationCanceledException)
             {
-                PushEvent("calibrationAborted", new { reason = "已由用户紧急停止，所有负载已终止且风扇控制权已安全归还。" });
+                _log.Warn("Calibration", "用户中止了测算流程");
+                PushEvent("calibrationAborted", new { reason = "已停止测算，负载已终止且风扇已恢复默认控制。" });
             }
             catch (Exception ex)
             {
-                PushEvent("calibrationAborted", new { reason = ex.Message });
+                _log.Error("Calibration", "测算流程异常终止", ex);
+                PushEvent("calibrationAborted", new { reason = $"测算中止：{ex.Message}" });
             }
             finally
             {
@@ -400,14 +373,65 @@ public sealed class WebViewBridge : IDisposable
                 _activeOrchestrator = null;
                 _calCts?.Dispose();
                 _calCts = null;
+
+                if (_pausedFanControlForCalibration)
+                {
+                    ResumeFanControlIfPaused();
+                    _pausedFanControlForCalibration = false;
+                }
             }
         });
 
-        return new { started = true };
+        return new { started = true, pausedFanControl = _pausedFanControlForCalibration };
+    }
+
+    private async Task<bool> PauseFanControlIfRunningAsync()
+    {
+        bool running = Process.GetProcessesByName("FanControl").Length > 0;
+        if (!running || !_fcInstall.Found || string.IsNullOrEmpty(_fcInstall.ExePath))
+            return false;
+
+        _log.Info("FanControl", "检测到 FanControl 正在运行，测算前先安全暂停以避免 PawnIO/SuperIO 总线冲突...");
+        FanControlDiscovery.ExitFanControlCli(_fcInstall.ExePath, 3000);
+
+        for (int i = 0; i < 15; i++)
+        {
+            if (Process.GetProcessesByName("FanControl").Length == 0)
+            {
+                _log.Info("FanControl", "FanControl 已安全退出，总线独占就绪。");
+                await Task.Delay(300);
+                return true;
+            }
+            await Task.Delay(200);
+        }
+
+        _log.Warn("FanControl", "FanControl 未在 3 秒内退出，将继续运行（如遇转速抢占请先手动托盘退出 FanControl）。");
+        return false;
+    }
+
+    private void ResumeFanControlIfPaused()
+    {
+        if (!_fcInstall.Found || string.IsNullOrEmpty(_fcInstall.ExePath)) return;
+        try
+        {
+            _log.Info("FanControl", "正在重新拉起 FanControl 恢复日常控速...");
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _fcInstall.ExePath,
+                Arguments = "-m",
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(_fcInstall.ExePath) ?? ""
+            });
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("FanControl", $"自动恢复 FanControl 失败: {ex.Message}");
+        }
     }
 
     private object HandleStopCalibration()
     {
+        _log.Warn("Calibration", "收到用户急停指令");
         RequestEmergencyStop();
         return new { stopped = true };
     }
@@ -418,7 +442,7 @@ public sealed class WebViewBridge : IDisposable
         return new { ok = true };
     }
 
-    private object? GetSavedProfileSummary()
+    private object GetSavedProfileSummary()
     {
         if (_currentProfile == null) return new { hasProfile = false };
         var balanced = _solver.Solve(_currentProfile, OptimizationPreferences.ForPreset(PresetMode.Balanced));
@@ -433,7 +457,7 @@ public sealed class WebViewBridge : IDisposable
     private OptimizationResult HandleSolveCurves(JsonElement payload)
     {
         if (_currentProfile == null)
-            throw new InvalidOperationException("尚无标定档案，请先完成一次全自动标定（或用仿真模式体验）。");
+            throw new InvalidOperationException("尚无标定档案，请先完成一次全自动测算。");
 
         var presetStr = payload.TryGetProperty("preset", out var pEl) ? pEl.GetString() : "Balanced";
         var preset = Enum.TryParse<PresetMode>(presetStr, true, out var parsed) ? parsed : PresetMode.Balanced;
@@ -469,7 +493,6 @@ public sealed class WebViewBridge : IDisposable
         double ambShift = payload.TryGetProperty("ambientTempOffsetC", out var aEl) ? aEl.GetDouble() : 0.0;
         bool includeCustom = payload.TryGetProperty("includeCustom", out var cEl) && cEl.GetBoolean();
         string? activatePreset = payload.TryGetProperty("activatePreset", out var actEl) ? actEl.GetString() : null;
-        string? customDir = payload.TryGetProperty("outputDir", out var dirEl) ? dirEl.GetString() : null;
 
         var bundle = new Dictionary<PresetMode, OptimizationResult>
         {
@@ -491,11 +514,9 @@ public sealed class WebViewBridge : IDisposable
             });
         }
 
-        string outDir = !string.IsNullOrWhiteSpace(customDir)
-            ? customDir
-            : (!string.IsNullOrEmpty(_fcInstall.ConfigDir)
-                ? _fcInstall.ConfigDir
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AutoFanTuner_Exports"));
+        string outDir = !string.IsNullOrEmpty(_fcInstall.ConfigDir)
+            ? _fcInstall.ConfigDir
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AutoFanTuner_Exports");
 
         string? baseCfg = _currentProfile.FanControlBaseConfigPath ?? _fcInstall.ActiveConfigPath;
 
@@ -506,13 +527,14 @@ public sealed class WebViewBridge : IDisposable
         }
         catch (UnauthorizedAccessException)
         {
-            // Fallback to user Documents if FanControl lives under Program Files and app is non-elevated
             var fallbackDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AutoFanTuner_Exports");
             res = _exporter.ExportPresetBundle(_currentProfile, bundle, fallbackDir, baseCfg);
-            res.Message = $"因当前未以管理员运行无法直接写入 Program Files，已导出至 {fallbackDir}；你可以复制到 FanControl\\Configurations 或以管理员身份重启后一键应用。";
+            res.Message = $"无管理员权限写入 Program Files，已导出至：{fallbackDir}";
+            _log.Warn("Export", res.Message);
             return res;
         }
 
+        _log.Info("Export", $"导出完成: Dir={res.OutputDirectory}, Files={string.Join(", ", res.ExportedFiles.Values.Select(Path.GetFileName))}");
         if (!string.IsNullOrEmpty(res.BackupPath))
             _lastBackupPath = res.BackupPath;
 
@@ -522,9 +544,10 @@ public sealed class WebViewBridge : IDisposable
             res.ExportedFiles.TryGetValue(activatePreset, out var targetFile))
         {
             bool switched = FanControlDiscovery.SwitchConfigCli(_fcInstall.ExePath, Path.GetFileName(targetFile));
-            res.Message += switched
-                ? $" 并已通过 FanControl 热切换启用 [{Path.GetFileName(targetFile)}]！"
-                : $" 请在 FanControl 中手动加载 [{Path.GetFileName(targetFile)}]。";
+            _log.Info("Export", $"FanControl 切换配置 [{Path.GetFileName(targetFile)}] -> {switched}");
+            res.Message = switched
+                ? $"已导出 3 套预设到 {res.OutputDirectory}，并已切换启用 {Path.GetFileName(targetFile)}。"
+                : $"已导出 3 套预设到 {res.OutputDirectory}，请在 FanControl 中加载 {Path.GetFileName(targetFile)}。";
         }
 
         return res;
@@ -533,7 +556,7 @@ public sealed class WebViewBridge : IDisposable
     private object HandleRestoreBackup()
     {
         if (string.IsNullOrEmpty(_lastBackupPath) || !File.Exists(_lastBackupPath))
-            throw new InvalidOperationException("未找到本次会话创建的备份文件。");
+            throw new InvalidOperationException("当前会话尚未生成可还原的备份文件。");
 
         if (!string.IsNullOrEmpty(_fcInstall.ActiveConfigPath))
         {
@@ -542,6 +565,7 @@ public sealed class WebViewBridge : IDisposable
                 FanControlDiscovery.SwitchConfigCli(_fcInstall.ExePath, Path.GetFileName(_fcInstall.ActiveConfigPath));
         }
 
+        _log.Info("Export", $"已还原备份: {_lastBackupPath}");
         return new { restored = true, backupPath = _lastBackupPath };
     }
 
@@ -556,19 +580,34 @@ public sealed class WebViewBridge : IDisposable
         return new { opened = false };
     }
 
-    private object HandleGenerateQr(JsonElement payload)
+    private object HandleGetLogs() => new
     {
-        var text = payload.GetProperty("text").GetString() ?? "";
-        return new { svg = LocalHttpsServer.GenerateQrSvg(text) };
+        logFile = _log.CurrentLogFile,
+        logDir = _log.LogDirectory,
+        entries = _log.GetRecentEntries()
+    };
+
+    private object HandleClearLogs()
+    {
+        _log.ClearRecent();
+        return new { cleared = true };
+    }
+
+    private object HandleOpenLogFolder()
+    {
+        Directory.CreateDirectory(_log.LogDirectory);
+        Process.Start(new ProcessStartInfo { FileName = _log.LogDirectory, UseShellExecute = true });
+        return new { opened = true, path = _log.LogDirectory };
     }
 
     private void PollLiveTelemetry()
     {
         if (_isCalibrating || _backend == null || !_backend.IsInitialized) return;
+        if (Interlocked.CompareExchange(ref _pollingBusy, 1, 0) != 0) return;
         try
         {
             var snap = _backend.SampleTelemetry();
-            if (_backend.Mode != ControlBackendMode.Simulated && _activeAudio != null && _activeAudio.IsConnected)
+            if (_activeAudio != null && _activeAudio.IsConnected)
             {
                 var a = _activeAudio.LatestSample;
                 snap.AudioDbfsA = a.DbfsA;
@@ -579,17 +618,22 @@ public sealed class WebViewBridge : IDisposable
             {
                 snap,
                 fans = _backend.GetFans(),
-                audioConnected = _activeAudio?.IsConnected == true || _backend.Mode == ControlBackendMode.Simulated,
-                audioSource = _activeAudio?.SourceName ?? (_backend.Mode == ControlBackendMode.Simulated ? "内置声学仿真" : "未连接")
+                audioConnected = _activeAudio?.IsConnected == true,
+                audioSource = _activeAudio?.SourceName ?? "未连接"
             });
         }
-        catch { }
+        catch (Exception ex)
+        {
+            _log.Warn("Telemetry", $"轮询异常: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pollingBusy, 0);
+        }
     }
 
-    private void OnAudioSample(AudioSample sample)
-    {
-        PushEvent("audioMeter", sample);
-    }
+    private void OnAudioSample(AudioSample sample) => PushEvent("audioMeter", sample);
+    private void OnLogEntry(LogEntry entry) => PushEvent("logEntry", entry);
 
     public void RequestEmergencyStop()
     {
@@ -599,10 +643,7 @@ public sealed class WebViewBridge : IDisposable
         try { _backend?.RestoreDefaultsAsync().GetAwaiter().GetResult(); } catch { }
     }
 
-    public void EmergencyShutdown()
-    {
-        RequestEmergencyStop();
-    }
+    public void EmergencyShutdown() => RequestEmergencyStop();
 
     private void SendResponse(string id, bool ok, object? data, string? error)
     {
@@ -626,6 +667,7 @@ public sealed class WebViewBridge : IDisposable
 
     public void Dispose()
     {
+        _log.EntryLogged -= OnLogEntry;
         _livePollTimer?.Dispose();
         RequestEmergencyStop();
         _cpuStress.Dispose();
@@ -633,5 +675,6 @@ public sealed class WebViewBridge : IDisposable
         _localHttps?.Dispose();
         if (_activeAudio is WasapiAudioSource w) w.Dispose();
         _backend?.Dispose();
+        if (_pausedFanControlForCalibration) ResumeFanControlIfPaused();
     }
 }
