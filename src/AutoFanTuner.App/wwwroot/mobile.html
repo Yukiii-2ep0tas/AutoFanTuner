@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>AutoFan 手机收音端 (本地局域网)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #f1f5f9; margin: 0; padding: 20px; }
+    .box { max-width: 440px; margin: 0 auto; background: #111827; border: 1px solid rgba(148,163,184,0.2); border-radius: 16px; padding: 20px; }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    p { font-size: 13px; color: #94a3b8; line-height: 1.5; }
+    .btn { width: 100%; border: none; border-radius: 12px; padding: 14px; font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 12px; }
+    .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; }
+    .btn-warn { background: #f59e0b; color: #111827; }
+    .btn:disabled { opacity: 0.45; }
+    .meter { margin-top: 16px; padding: 14px; background: #0f172a; border-radius: 12px; }
+    .big { font-size: 32px; font-weight: 800; color: #38bdf8; }
+    .bar { height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 10px; }
+    .fill { height: 100%; width: 4%; background: linear-gradient(90deg, #34d399, #38bdf8, #fb7185); }
+    .status { font-size: 12.5px; color: #34d399; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>🎙️ AutoFan 手机收音端</h1>
+    <p>原始音频仅在本机浏览器计算分贝与共振峰，绝不录音上传。请把手机放在平时耳朵位置并保持屏幕常亮。</p>
+    <button id="btnStart" class="btn btn-primary">点击授权并开始收音</button>
+    <button id="btnAnnoyed" class="btn btn-warn" disabled>👂 听着开始觉得吵了（可选锚点）</button>
+    <div class="meter">
+      <div>A-计权响度：<span id="dbVal" class="big">-70.0</span> dBFS(A)</div>
+      <div style="font-size:12.5px;color:#94a3b8;margin-top:4px;">主峰频率：<span id="hzVal">0</span> Hz · 尖峰突出度：<span id="tonVal">0</span> dB</div>
+      <div class="bar"><div id="barFill" class="fill"></div></div>
+      <div id="status" class="status">等待授权麦克风...</div>
+    </div>
+  </div>
+  <script>
+    let running = false;
+    document.getElementById("btnStart").addEventListener("click", async () => {
+      if (running) return;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          video: false
+        });
+        const track = stream.getAudioTracks()[0];
+        const s = track.getSettings ? track.getSettings() : {};
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = ctx.createMediaStreamSource(stream);
+
+        // IEC A-weighting approx via biquad filters
+        const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6;
+        const hp2 = ctx.createBiquadFilter(); hp2.type = "highpass"; hp2.frequency.value = 107.7;
+        const hp3 = ctx.createBiquadFilter(); hp3.type = "highpass"; hp3.frequency.value = 737.9; hp3.Q.value = 0.55;
+        const lp1 = ctx.createBiquadFilter(); lp1.type = "lowpass"; lp1.frequency.value = 12194;
+        const analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
+
+        src.connect(hp1); hp1.connect(hp2); hp2.connect(hp3); hp3.connect(lp1); lp1.connect(analyser);
+
+        const timeBuf = new Float32Array(analyser.fftSize);
+        const freqBuf = new Float32Array(analyser.frequencyBinCount);
+        running = true;
+        document.getElementById("btnStart").disabled = true;
+        document.getElementById("btnAnnoyed").disabled = false;
+        document.getElementById("status").textContent =
+          `✅ 收音中 (AGC:${s.autoGainControl ?? "off"} NS:${s.noiseSuppression ?? "off"})`;
+
+        setInterval(async () => {
+          analyser.getFloatTimeDomainData(timeBuf);
+          analyser.getFloatFrequencyData(freqBuf);
+          let sumSq = 0;
+          for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i];
+          const rms = Math.sqrt(sumSq / timeBuf.length);
+          const dbfsA = 20 * Math.log10(Math.max(rms, 1e-6)) + 2.0;
+
+          const binHz = ctx.sampleRate / analyser.fftSize;
+          const minBin = Math.max(2, Math.floor(80 / binHz));
+          const maxBin = Math.min(freqBuf.length - 4, Math.floor(6000 / binHz));
+          let bestProm = 0, bestHz = 0;
+          for (let i = minBin + 4; i <= maxBin - 4; i++) {
+            let sum = 0, cnt = 0;
+            for (let k = i - 6; k <= i + 6; k++) {
+              if (Math.abs(k - i) <= 1) continue;
+              sum += freqBuf[k]; cnt++;
+            }
+            const prom = freqBuf[i] - (sum / cnt);
+            if (prom > bestProm) { bestProm = prom; bestHz = i * binHz; }
+          }
+
+          document.getElementById("dbVal").textContent = dbfsA.toFixed(1);
+          document.getElementById("hzVal").textContent = Math.round(bestHz);
+          document.getElementById("tonVal").textContent = bestProm.toFixed(1);
+          document.getElementById("barFill").style.width = `${Math.max(3, Math.min(100, ((dbfsA + 70) / 60) * 100))}%`;
+
+          try {
+            await fetch("/api/metric", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ dbfsA: +dbfsA.toFixed(2), rawDbfs: +dbfsA.toFixed(2), peakHz: +bestHz.toFixed(1), tonalityDb: +bestProm.toFixed(2) })
+            });
+          } catch { }
+        }, 160);
+      } catch (e) {
+        document.getElementById("status").textContent = "❌ 麦克风打开失败: " + e.message;
+      }
+    });
+
+    document.getElementById("btnAnnoyed").addEventListener("click", async () => {
+      await fetch("/api/metric", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ annoyed: true }) });
+    });
+  </script>
+</body>
+</html>
