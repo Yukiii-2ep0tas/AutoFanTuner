@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 using AutoFanTuner.Core.Models;
 
 namespace AutoFanTuner.Core.FanControl;
@@ -14,7 +15,8 @@ public sealed class FanControlExporter
 {
     private static readonly JsonSerializerOptions PrettyJson = new()
     {
-        WriteIndented = true
+        WriteIndented = true,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
     };
 
     public string BuildFanControlJson(

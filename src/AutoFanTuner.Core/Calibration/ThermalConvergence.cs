@@ -54,17 +54,17 @@ public static class ThermalConvergence
         // Compute linear regression slope over the trailing steadyWindowSec
         var window = samples.Where(s => s.TimeSec >= samples[^1].TimeSec - steadyWindowSec).ToList();
         double slopePerSec = window.Count >= 4 ? LinearSlope(window) : 99.0;
-        double driftOver20s = Math.Abs(slopePerSec * 20.0);
+        double driftOverWindow = Math.Abs(slopePerSec * Math.Min(20.0, steadyWindowSec));
 
         // Fit 1st-order exponential curve once we have enough bend
-        var expFit = elapsed >= Math.Max(12.0, minDwellSec * 0.7)
+        var expFit = elapsed >= Math.Max(minDwellSec * 0.65, 0.8)
             ? FitFirstOrderExponential(samples)
             : new ExponentialFitResult { IsValid = false };
 
         double tau = expFit.IsValid ? expFit.TimeConstantSec : 25.0;
 
         // 1. Standard true steady-state convergence check
-        if (elapsed >= minDwellSec && window.Count >= 5 && driftOver20s <= steadyDriftThresholdC)
+        if (elapsed >= minDwellSec && window.Count >= 4 && driftOverWindow <= steadyDriftThresholdC)
         {
             return new ConvergenceEvaluation
             {
@@ -72,9 +72,9 @@ public static class ThermalConvergence
                 UsedExtrapolation = false,
                 EstimatedEquilibriumTempC = Math.Round(latestTemp, 2),
                 TimeConstantSec = Math.Round(tau, 1),
-                SlopeCPer20Sec = Math.Round(driftOver20s, 3),
+                SlopeCPer20Sec = Math.Round(driftOverWindow, 3),
                 ExtrapolationR2 = expFit.IsValid ? Math.Round(expFit.RSquared, 4) : 1.0,
-                StatusText = $"已达热平衡 (20s 漂移 {driftOver20s:F2}°C)"
+                StatusText = $"已达热平衡 (窗口漂移 {driftOverWindow:F2}°C)"
             };
         }
 
@@ -92,7 +92,7 @@ public static class ThermalConvergence
                 UsedExtrapolation = true,
                 EstimatedEquilibriumTempC = Math.Round(expFit.AsymptoteTempC, 2),
                 TimeConstantSec = Math.Round(expFit.TimeConstantSec, 1),
-                SlopeCPer20Sec = Math.Round(driftOver20s, 3),
+                SlopeCPer20Sec = Math.Round(driftOverWindow, 3),
                 ExtrapolationR2 = Math.Round(expFit.RSquared, 4),
                 StatusText = $"指数外推收敛 (T∞≈{expFit.AsymptoteTempC:F1}°C, τ={expFit.TimeConstantSec:F0}s, R²={expFit.RSquared:F3})"
             };
@@ -110,7 +110,7 @@ public static class ThermalConvergence
                 UsedExtrapolation = expFit.IsValid && expFit.RSquared >= 0.92,
                 EstimatedEquilibriumTempC = Math.Round(bestEst, 2),
                 TimeConstantSec = Math.Round(tau, 1),
-                SlopeCPer20Sec = Math.Round(driftOver20s, 3),
+                SlopeCPer20Sec = Math.Round(driftOverWindow, 3),
                 ExtrapolationR2 = expFit.IsValid ? Math.Round(expFit.RSquared, 4) : 0,
                 StatusText = $"达到单步时间上限，取收敛估计 {bestEst:F1}°C"
             };
@@ -121,9 +121,9 @@ public static class ThermalConvergence
             IsDone = false,
             EstimatedEquilibriumTempC = expFit.IsValid && expFit.RSquared > 0.9 ? expFit.AsymptoteTempC : latestTemp,
             TimeConstantSec = tau,
-            SlopeCPer20Sec = driftOver20s,
+            SlopeCPer20Sec = driftOverWindow,
             ExtrapolationR2 = expFit.IsValid ? expFit.RSquared : 0,
-            StatusText = $"判稳中 (已测 {elapsed:F0}s, 20s 温变 {driftOver20s:F2}°C)"
+            StatusText = $"判稳中 (已测 {elapsed:F0}s, 窗口温变 {driftOverWindow:F2}°C)"
         };
     }
 

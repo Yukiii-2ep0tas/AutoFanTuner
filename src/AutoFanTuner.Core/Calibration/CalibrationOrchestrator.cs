@@ -127,7 +127,7 @@ public sealed class CalibrationOrchestrator
             CreatedAtUtc = DateTime.UtcNow,
             SpeedMode = speedMode,
             BackendUsed = _hw.Mode,
-            UsedMicrophone = _audio != null && (_audio.IsConnected || _hw.Mode == ControlBackendMode.Simulated),
+            UsedMicrophone = _hw.Mode == ControlBackendMode.Simulated || (_audio != null && _audio.IsConnected),
             AudioSourceName = _audio?.SourceName ?? (_hw.Mode == ControlBackendMode.Simulated ? "内置声学仿真源" : "无麦经验估算"),
             FanControlBaseConfigPath = fanControlBaseConfigPath
         };
@@ -232,9 +232,9 @@ public sealed class CalibrationOrchestrator
 
             // ===================== STAGE 2: ADAPTIVE MIMO THERMAL & FREQUENCY ID =====================
             bool useFastExtrap = speedMode == CalibrationSpeedMode.Fast;
-            double minDwell = _fastSimulationTiming ? 2.5 : (useFastExtrap ? 22.0 : 24.0);
-            double maxDwell = _fastSimulationTiming ? 10.0 : (useFastExtrap ? 65.0 : 150.0);
-            double steadyWindow = _fastSimulationTiming ? 1.8 : 18.0;
+            double minDwell = _fastSimulationTiming ? 1.0 : (useFastExtrap ? 22.0 : 24.0);
+            double maxDwell = _fastSimulationTiming ? 2.6 : (useFastExtrap ? 65.0 : 150.0);
+            double steadyWindow = _fastSimulationTiming ? 0.8 : 18.0;
 
             var midCmds = unlockedFans.ToDictionary(f => f.Id, _ => 45f);
             await _hw.SetAllFanSpeedsAsync(midCmds, ct);
@@ -452,8 +452,8 @@ public sealed class CalibrationOrchestrator
         double maxCpuSpike = 0, maxGpuSpike = 0;
 
         int pulses = _fastSimulationTiming ? 2 : 3;
-        int pulseMs = _fastSimulationTiming ? 500 : 2200;
-        int restMs = _fastSimulationTiming ? 500 : 3000;
+        int pulseMs = _fastSimulationTiming ? 200 : 2200;
+        int restMs = _fastSimulationTiming ? 200 : 3000;
 
         for (int p = 0; p < pulses; p++)
         {
@@ -680,8 +680,8 @@ public sealed class CalibrationOrchestrator
 
     private async Task<double> SampleAverageDbfsAsync(int durationMs, CancellationToken ct)
     {
-        int scaled = _fastSimulationTiming ? Math.Min(250, durationMs) : durationMs;
-        int steps = Math.Max(3, scaled / 120);
+        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
+        int steps = Math.Max(3, scaled / (_fastSimulationTiming ? 30 : 120));
         var vals = new List<double>();
         for (int i = 0; i < steps; i++)
         {
@@ -698,8 +698,8 @@ public sealed class CalibrationOrchestrator
     private async Task<(double AvgDb, double AvgRpm, double PeakHz, double Tonality, TelemetrySnapshot LastSnap)>
         SampleStepAudioAndRpmAsync(string fanId, int durationMs, double ambientDbfs, CancellationToken ct)
     {
-        int scaled = _fastSimulationTiming ? Math.Min(220, durationMs) : durationMs;
-        int steps = Math.Max(3, scaled / 150);
+        int scaled = _fastSimulationTiming ? Math.Min(90, durationMs) : durationMs;
+        int steps = Math.Max(3, scaled / (_fastSimulationTiming ? 30 : 150));
         var dbs = new List<double>();
         var rpms = new List<double>();
         double bestTonality = 0, bestPeak = 0;
@@ -736,7 +736,7 @@ public sealed class CalibrationOrchestrator
     }
 
     private Task DelayScaledAsync(int ms, CancellationToken ct) =>
-        Task.Delay(_fastSimulationTiming ? Math.Min(120, ms) : ms, ct);
+        Task.Delay(_fastSimulationTiming ? Math.Min(45, ms) : ms, ct);
 
     private static double EstimateRelativeDbaFromRpm(double rpm, FanRole role)
     {

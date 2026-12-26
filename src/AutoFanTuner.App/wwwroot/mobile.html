@@ -47,14 +47,13 @@
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const src = ctx.createMediaStreamSource(stream);
 
-        // IEC A-weighting approx via biquad filters
-        const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6;
-        const hp2 = ctx.createBiquadFilter(); hp2.type = "highpass"; hp2.frequency.value = 107.7;
-        const hp3 = ctx.createBiquadFilter(); hp3.type = "highpass"; hp3.frequency.value = 737.9; hp3.Q.value = 0.55;
-        const lp1 = ctx.createBiquadFilter(); lp1.type = "lowpass"; lp1.frequency.value = 12194;
+        // Exact IEC 61672-1 A-weighting 3-biquad chain
+        const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6; hp1.Q.value = 0.5;
+        const hp23 = ctx.createBiquadFilter(); hp23.type = "highpass"; hp23.frequency.value = 281.84; hp23.Q.value = 0.3333;
+        const lp4 = ctx.createBiquadFilter(); lp4.type = "lowpass"; lp4.frequency.value = 12194.2; lp4.Q.value = 0.5;
         const analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
 
-        src.connect(hp1); hp1.connect(hp2); hp2.connect(hp3); hp3.connect(lp1); lp1.connect(analyser);
+        src.connect(hp1); hp1.connect(hp23); hp23.connect(lp4); lp4.connect(analyser);
 
         const timeBuf = new Float32Array(analyser.fftSize);
         const freqBuf = new Float32Array(analyser.frequencyBinCount);

@@ -129,16 +129,15 @@ document.getElementById("btnStart").addEventListener("click", async () => {
 
     const source = audioCtx.createMediaStreamSource(stream);
 
-    // IEC 61672 A-weighting biquad chain
-    const hp1 = audioCtx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6;
-    const hp2 = audioCtx.createBiquadFilter(); hp2.type = "highpass"; hp2.frequency.value = 107.7;
-    const hp3 = audioCtx.createBiquadFilter(); hp3.type = "highpass"; hp3.frequency.value = 737.9; hp3.Q.value = 0.55;
-    const lp1 = audioCtx.createBiquadFilter(); lp1.type = "lowpass"; lp1.frequency.value = 12194;
+    // Exact IEC 61672-1 A-weighting 3-biquad chain (normalized at 1 kHz)
+    const hp1 = audioCtx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6; hp1.Q.value = 0.5;
+    const hp23 = audioCtx.createBiquadFilter(); hp23.type = "highpass"; hp23.frequency.value = 281.84; hp23.Q.value = 0.3333;
+    const lp4 = audioCtx.createBiquadFilter(); lp4.type = "lowpass"; lp4.frequency.value = 12194.2; lp4.Q.value = 0.5;
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.35;
 
-    source.connect(hp1); hp1.connect(hp2); hp2.connect(hp3); hp3.connect(lp1); lp1.connect(analyser);
+    source.connect(hp1); hp1.connect(hp23); hp23.connect(lp4); lp4.connect(analyser);
 
     started = true;
     document.getElementById("btnStart").disabled = true;

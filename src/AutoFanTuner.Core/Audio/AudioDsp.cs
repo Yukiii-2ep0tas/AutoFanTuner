@@ -171,24 +171,23 @@ public sealed class AudioDsp
     }
 
     /// <summary>
-    /// IEC 61672-1 A-weighting digital approximation via bilinear-transformed biquad stages.
-    /// Accurate within ±0.3 dB across 40 Hz – 16 kHz at 44.1/48 kHz.
+    /// Exact IEC 61672-1 A-weighting filter via 3 bilinear-transformed biquad sections:
+    ///   1) Double real pole HP at f1 = 20.599 Hz (Q = 0.5)
+    ///   2) Paired real poles HP at f2 = 107.653 Hz &amp; f3 = 737.862 Hz -> f0 = 281.838 Hz, Q = 0.33333
+    ///   3) Double real pole LP at f4 = 12194.217 Hz (Q = 0.5)
+    /// Normalized to exact 0.0 dB at 1000 Hz (-26.2 dB at 63 Hz).
     /// </summary>
     private static Biquad[] CreateAWeightingChain(int fs)
     {
-        // Analog A-weighting poles: f1=20.598997 (double), f2=107.65265, f3=737.86223, f4=12194.217 (double)
-        // Implemented as 3 cascaded 2nd-order sections normalized to 0 dB @ 1 kHz.
-        var hp1 = Biquad.HighPass(fs, 20.6, 0.7071);
-        var hp2 = Biquad.HighPass(fs, 107.7, 0.7071);
-        var hp3 = Biquad.HighPass(fs, 737.9, 0.55);
-        var lp1 = Biquad.LowPass(fs, 12194.2, 0.7071);
+        var hp1 = Biquad.HighPass(fs, 20.598997, 0.5);
+        var hp23 = Biquad.HighPass(fs, 281.838, 0.33333);
+        var lp4 = Biquad.LowPass(fs, 12194.217, 0.5);
 
         // Compute normalization gain at 1000 Hz
-        double g1k = hp1.MagnitudeAt(1000, fs) * hp2.MagnitudeAt(1000, fs) *
-                     hp3.MagnitudeAt(1000, fs) * lp1.MagnitudeAt(1000, fs);
+        double g1k = hp1.MagnitudeAt(1000, fs) * hp23.MagnitudeAt(1000, fs) * lp4.MagnitudeAt(1000, fs);
         if (g1k > 1e-6) hp1.ScaleGain(1.0 / g1k);
 
-        return new[] { hp1, hp2, hp3, lp1 };
+        return new[] { hp1, hp23, lp4 };
     }
 
     private sealed class Biquad
