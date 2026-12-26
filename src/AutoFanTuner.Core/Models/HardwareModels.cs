@@ -125,4 +125,10 @@ public sealed class SystemCheckReport
     public List<TempSensorInfo> TempSensors { get; set; } = new();
     public List<AudioDeviceInfo> AudioDevices { get; set; } = new();
     public List<string> Warnings { get; set; } = new();
+    public bool AdlxActive { get; set; }
+    public bool FurMarkFound { get; set; }
+    public string? FurMarkPath { get; set; }
+    public string CpuStressEngine { get; set; } = string.Empty;
+    public string GpuStressEngine { get; set; } = string.Empty;
+    public bool WingetAvailable { get; set; }
 }

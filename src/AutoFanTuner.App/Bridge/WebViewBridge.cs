@@ -37,8 +37,8 @@ public sealed class WebViewBridge : IDisposable
     private readonly MobileRelayAudioSource _mobileAudio = new();
     private LocalHttpsServer? _localHttps;
 
-    private readonly CpuStressGenerator _cpuStress = new();
-    private readonly GpuStressGenerator _gpuStress = new();
+    private readonly HybridCpuStressGenerator _cpuStress = new();
+    private readonly FurMarkGpuStressGenerator _gpuStress = new();
     private readonly AcousticThermalSolver _solver = new();
     private readonly FanControlExporter _exporter = new();
 
@@ -95,6 +95,7 @@ public sealed class WebViewBridge : IDisposable
                 object? result = action switch
                 {
                     "systemCheck" => await HandleSystemCheckAsync(),
+                    "installFurMark" => await HandleInstallFurMarkAsync(),
                     "relaunchAsAdmin" => HandleRelaunchAsAdmin(),
                     "setFanLocked" => HandleSetFanLocked(payload),
                     "selectAudio" => await HandleSelectAudioAsync(payload),
@@ -147,11 +148,14 @@ public sealed class WebViewBridge : IDisposable
         if (!pawnInstalled)
             warnings.Add("未检测到 PawnIO 驱动，请先安装新版 FanControl 或 PawnIO。");
 
-        bool gpuReady = _gpuStress.ProbeDevice(out var gpuMsg);
-        _log.Info("Check", $"GPU D3D11 发热源探针: Ready={gpuReady} ({gpuMsg})");
-        if (!gpuReady) warnings.Add($"GPU 发热源异常：{gpuMsg}");
+        var tools = ExternalStressDiscovery.Discover();
+        _cpuStress.RefreshToolPath();
+        _gpuStress.RefreshToolPath(tools.FurMarkExePath);
+        _log.Info("Check", $"烤机引擎探测: CPU=[{tools.CpuEngineLabel}], GPU=[{tools.GpuEngineLabel}], FurMark={tools.FurMarkFound} ({tools.FurMarkExePath ?? "无"}), Winget={tools.WingetAvailable}");
+        if (!tools.FurMarkFound)
+            warnings.Add("未检测到 FurMark 2，建议点击右上角「安装 FurMark 2」以确保显卡满载 TDP 烤机。");
 
-        // Always use direct LHM+PawnIO hardware discovery (100% out-of-the-box even without any existing userConfig.json!).
+        // Always use direct LHM+PawnIO+ADLX hardware discovery (100% out-of-the-box even without any existing userConfig.json!).
         // Existing FanControl config is used strictly as optional naming/export template.
         if (_backend != null)
         {
@@ -159,7 +163,8 @@ public sealed class WebViewBridge : IDisposable
             _backend = null;
         }
 
-        _backend = new LhmHardwareBackend(_fcBaseConfig, _log);
+        var lhmBackend = new LhmHardwareBackend(_fcBaseConfig, _log);
+        _backend = lhmBackend;
         await _backend.InitializeAsync();
         _backend.SampleTelemetry();
 
@@ -179,8 +184,23 @@ public sealed class WebViewBridge : IDisposable
             Fans = _backend.GetFans().ToList(),
             TempSensors = _backend.GetTempSensors().ToList(),
             AudioDevices = WasapiAudioSource.ListCaptureDevices(),
-            Warnings = warnings
+            Warnings = warnings,
+            AdlxActive = lhmBackend.IsAdlxActive,
+            FurMarkFound = tools.FurMarkFound,
+            FurMarkPath = tools.FurMarkExePath,
+            CpuStressEngine = tools.CpuEngineLabel,
+            GpuStressEngine = tools.GpuEngineLabel,
+            WingetAvailable = tools.WingetAvailable
         };
+    }
+
+    private async Task<object> HandleInstallFurMarkAsync()
+    {
+        var (success, message, installedExe) = await ExternalStressDiscovery.InstallFurMarkViaWingetAsync(_log);
+        _gpuStress.RefreshToolPath(installedExe);
+        if (!success)
+            throw new InvalidOperationException(message);
+        return new { installed = true, path = installedExe, message };
     }
 
     private object HandleRelaunchAsAdmin()
@@ -334,6 +354,10 @@ public sealed class WebViewBridge : IDisposable
             ? parsed
             : CalibrationSpeedMode.Standard;
 
+        _gpuStress.RefreshToolPath();
+        _cpuStress.RefreshToolPath();
+        _log.Info("Calibration", $"准备启动测算 (模式={speedMode}): CPU引擎=[{_cpuStress.Name}], GPU引擎=[{_gpuStress.Name}], FurMark就绪={_gpuStress.UsingFurMark}");
+
         // Pause running FanControl ONCE before calibration so ONLY AutoFanTuner touches PawnIO/SuperIO!
         // This completely eliminates dual-process kernel contention, ADLX crashes, and PC freeze!
         _pausedFanControlForCalibration = await PauseFanControlIfRunningAsync();
@@ -402,13 +426,25 @@ public sealed class WebViewBridge : IDisposable
             if (Process.GetProcessesByName("FanControl").Length == 0)
             {
                 _log.Info("FanControl", "FanControl 已安全退出，总线独占就绪。");
-                await Task.Delay(300);
+                await Task.Delay(350);
                 return true;
             }
             await Task.Delay(200);
         }
 
-        _log.Warn("FanControl", "FanControl 未在 3 秒内退出，将继续运行（如遇转速抢占请先手动托盘退出 FanControl）。");
+        // Fallback: try gentle CloseMainWindow when CLI -e did not terminate it
+        foreach (var p in Process.GetProcessesByName("FanControl"))
+        {
+            try { p.CloseMainWindow(); } catch { }
+        }
+        await Task.Delay(800);
+        if (Process.GetProcessesByName("FanControl").Length == 0)
+        {
+            _log.Info("FanControl", "FanControl 已通过窗口关闭指令退出，总线独占就绪。");
+            return true;
+        }
+
+        _log.Warn("FanControl", "FanControl 未在 4 秒内退出，将继续运行（如遇转速抢占请先手动托盘退出 FanControl）。");
         return false;
     }
 

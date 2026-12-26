@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -6,48 +5,52 @@ using System.Runtime.Intrinsics.X86;
 namespace AutoFanTuner.Core.Stress;
 
 /// <summary>
-/// Lightweight native C# multi-thread AVX2/FMA CPU thermal load generator.
-/// Supports smooth duty-cycle intensity control (0.1..1.0) and instant stop with zero external tools.
+/// Full-power multi-port AVX2/FMA + L1/L2 cache pressure CPU burner (all logical cores, ZERO Thread.Sleep!).
+/// Designed to break execution-port dependency chains and pull true full CPU Package PPT wattage.
 /// </summary>
 public sealed class CpuStressGenerator : IStressGenerator
 {
     private CancellationTokenSource? _cts;
-    private Task[]? _workers;
+    private Thread[]? _workers;
     private volatile float _intensity;
     private readonly int _threadCount;
 
-    public string Name => "内置轻量 CPU 发热源 (AVX2/FMA)";
+    public string Name => "内置全核满血 AVX2/FMA";
     public bool IsRunning => _cts != null && !_cts.IsCancellationRequested;
     public float TargetIntensity => _intensity;
 
     public CpuStressGenerator(int? threadCount = null)
     {
-        // Leave 1 logical core free so telemetry sampling and safety watchdog stay ultra-responsive
-        _threadCount = Math.Max(1, threadCount ?? Math.Max(1, Environment.ProcessorCount - 1));
+        _threadCount = Math.Max(1, threadCount ?? Environment.ProcessorCount);
     }
 
     public void Start(float intensity = 1.0f)
     {
         Stop();
-        _intensity = Math.Clamp(intensity, 0.05f, 1.0f);
+        _intensity = Math.Clamp(intensity, 0.1f, 1.0f);
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
 
-        _workers = new Task[_threadCount];
-        for (int i = 0; i < _threadCount; i++)
+        int activeThreads = Math.Max(1, (int)Math.Round(_threadCount * _intensity));
+        _workers = new Thread[activeThreads];
+        for (int i = 0; i < activeThreads; i++)
         {
             int seed = i + 1;
-            _workers[i] = Task.Factory.StartNew(
-                () => BurnLoop(seed, token),
-                token,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+            var t = new Thread(() => BurnLoop(seed, token))
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.BelowNormal, // Keeps UI, watchdog & audio 100% responsive while saturating 100% CPU!
+                Name = $"AutoFanCpuBurn-{i}"
+            };
+            t.Start();
+            _workers[i] = t;
         }
     }
 
     public void SetIntensity(float intensity)
     {
         _intensity = Math.Clamp(intensity, 0.0f, 1.0f);
+        if (_intensity <= 0.01f) Stop();
     }
 
     public void Stop()
@@ -60,7 +63,10 @@ public sealed class CpuStressGenerator : IStressGenerator
             try { cts.Cancel(); } catch { }
             if (_workers != null)
             {
-                try { Task.WaitAll(_workers, 500); } catch { }
+                foreach (var t in _workers)
+                {
+                    try { t.Join(300); } catch { }
+                }
                 _workers = null;
             }
             cts.Dispose();
@@ -68,76 +74,72 @@ public sealed class CpuStressGenerator : IStressGenerator
     }
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
-    private void BurnLoop(int seed, CancellationToken ct)
+    private static void BurnLoop(int seed, CancellationToken ct)
     {
-        // Keep data strictly in registers / L1 cache so execution units generate steady heat
-        var sw = Stopwatch.StartNew();
-        const double windowMs = 40.0;
+        // Per-thread 256 KB buffer fits inside L2 cache to light up L1/L2 load/store + both FMA pipes simultaneously
+        var cacheBuf = new double[32768];
+        for (int i = 0; i < cacheBuf.Length; i++) cacheBuf[i] = 1.0 + (i + seed) * 1e-6;
 
         if (Fma.IsSupported && Avx.IsSupported)
         {
-            var a = Vector256.Create(1.000001 + seed * 0.0001, 1.000002, 1.000003, 1.000004);
-            var b = Vector256.Create(0.999999, 0.999998, 0.999997, 0.999996);
-            var c = Vector256.Create(0.5, 0.25, 0.75, 0.125);
-            var d = Vector256.Create(0.3, 0.6, 0.9, 0.4);
+            // 8 independent YMM accumulators -> saturates dual 256-bit FMA pipelines with zero data-dependency stalls
+            var k1 = Vector256.Create(1.0000003, 0.9999997, 1.0000005, 0.9999995);
+            var k2 = Vector256.Create(0.9999998, 1.0000002, 0.9999994, 1.0000006);
+            var a0 = Vector256.Create(0.11 + seed * 1e-4, 0.22, 0.33, 0.44);
+            var a1 = Vector256.Create(0.55, 0.66, 0.77, 0.88);
+            var a2 = Vector256.Create(0.13, 0.27, 0.41, 0.59);
+            var a3 = Vector256.Create(0.67, 0.73, 0.83, 0.97);
+            var a4 = Vector256.Create(0.19, 0.29, 0.37, 0.47);
+            var a5 = Vector256.Create(0.53, 0.61, 0.71, 0.79);
+            var a6 = Vector256.Create(0.17, 0.31, 0.43, 0.57);
+            var a7 = Vector256.Create(0.63, 0.69, 0.81, 0.91);
+            int idx = 0;
 
             while (!ct.IsCancellationRequested)
             {
-                float duty = _intensity;
-                if (duty <= 0.01f)
+                for (int iter = 0; iter < 4096; iter++)
                 {
-                    Thread.Sleep(15);
-                    continue;
+                    a0 = Fma.MultiplyAdd(a0, k1, k2);
+                    a1 = Fma.MultiplyAdd(a1, k2, k1);
+                    a2 = Fma.MultiplyAdd(a2, k1, a0);
+                    a3 = Fma.MultiplyAdd(a3, k2, a1);
+                    a4 = Fma.MultiplyAdd(a4, k1, k2);
+                    a5 = Fma.MultiplyAdd(a5, k2, k1);
+                    a6 = Fma.MultiplyAdd(a6, k1, a4);
+                    a7 = Fma.MultiplyAdd(a7, k2, a5);
+
+                    // Prevent unbounded exponent growth while exercising subtract units
+                    a0 = Avx.Subtract(a0, k2);
+                    a1 = Avx.Subtract(a1, k1);
+                    a2 = Avx.Subtract(a2, a0);
+                    a3 = Avx.Subtract(a3, a1);
+                    a4 = Avx.Subtract(a4, k2);
+                    a5 = Avx.Subtract(a5, k1);
+                    a6 = Avx.Subtract(a6, a4);
+                    a7 = Avx.Subtract(a7, a5);
                 }
 
-                sw.Restart();
-                double activeMs = windowMs * duty;
-                while (sw.Elapsed.TotalMilliseconds < activeMs && !ct.IsCancellationRequested)
-                {
-                    for (int k = 0; k < 4096; k++)
-                    {
-                        c = Fma.MultiplyAdd(a, b, c);
-                        d = Fma.MultiplyAdd(b, a, d);
-                        c = Avx.Subtract(c, b);
-                        d = Avx.Subtract(d, a);
-                    }
-                }
-
-                int sleepMs = (int)(windowMs - sw.Elapsed.TotalMilliseconds);
-                if (sleepMs > 1 && duty < 0.98f)
-                    Thread.Sleep(sleepMs);
+                // Touch L2 cache line to engage cache + uncore power
+                idx = (idx + 8) & 32767;
+                cacheBuf[idx] = a0.ToScalar() + a7.ToScalar();
+                a0 = Vector256.Create(cacheBuf[(idx + 128) & 32767], 0.22, 0.33, 0.44);
             }
-            GC.KeepAlive(c.ToScalar() + d.ToScalar());
+            GC.KeepAlive(cacheBuf[0]);
         }
         else
         {
-            double x = 1.00001 + seed * 0.001;
-            double y = 0.99999;
-            double acc = 0.5;
+            double a0 = 0.2, a1 = 0.4, a2 = 0.6, a3 = 0.8;
             while (!ct.IsCancellationRequested)
             {
-                float duty = _intensity;
-                if (duty <= 0.01f)
+                for (int iter = 0; iter < 16384; iter++)
                 {
-                    Thread.Sleep(15);
-                    continue;
+                    a0 = Math.FusedMultiplyAdd(a0, 1.000001, 0.999999) - 0.999999;
+                    a1 = Math.FusedMultiplyAdd(a1, 0.999999, 1.000001) - 1.000001;
+                    a2 = Math.FusedMultiplyAdd(a2, 1.000002, 0.999998) - 0.999998;
+                    a3 = Math.FusedMultiplyAdd(a3, 0.999998, 1.000002) - 1.000002;
                 }
-
-                sw.Restart();
-                double activeMs = windowMs * duty;
-                while (sw.Elapsed.TotalMilliseconds < activeMs && !ct.IsCancellationRequested)
-                {
-                    for (int k = 0; k < 8192; k++)
-                    {
-                        acc = Math.FusedMultiplyAdd(x, y, acc) - 0.99999;
-                    }
-                }
-
-                int sleepMs = (int)(windowMs - sw.Elapsed.TotalMilliseconds);
-                if (sleepMs > 1 && duty < 0.98f)
-                    Thread.Sleep(sleepMs);
             }
-            GC.KeepAlive(acc);
+            GC.KeepAlive(a0 + a1 + a2 + a3);
         }
     }
 

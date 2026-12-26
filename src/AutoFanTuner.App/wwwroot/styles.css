@@ -446,25 +446,26 @@ svg.lucide {
 /* ==================== Step 1: Hardware ==================== */
 .chip-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 10px;
   flex-shrink: 0;
 }
 .env-chip {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 12px 14px;
+  padding: 11px 12px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
 }
-.env-chip svg { width: 18px; height: 18px; color: var(--accent); }
+.env-chip svg { width: 17px; height: 17px; color: var(--accent); }
 .env-chip.ok svg { color: var(--ok); }
 .env-chip.warn { border-color: rgba(251, 191, 36, 0.4); }
 .env-chip.warn svg { color: var(--warn); }
-.env-k { font-size: 12.5px; color: var(--text-dim); }
-.env-chip strong { margin-left: auto; font-size: 14px; }
+.env-k { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+.env-chip strong { margin-left: auto; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .view-scroll {
   flex: 1;

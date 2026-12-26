@@ -88,6 +88,9 @@
           </div>
 
           <div class="bar-controls">
+            <button id="btnInstallFurMark" class="btn btn-warn hidden">
+              <i data-lucide="download"></i><span>安装 FurMark 2</span>
+            </button>
             <button id="btnRescan" class="btn btn-ghost">
               <i data-lucide="refresh-cw"></i><span>重新扫描</span>
             </button>
@@ -111,10 +114,15 @@
             <span class="env-k">FanControl</span>
             <strong id="stFc">--</strong>
           </div>
-          <div class="env-chip">
-            <i data-lucide="thermometer"></i>
-            <span class="env-k">传感器</span>
-            <strong id="stSensors">0</strong>
+          <div class="env-chip" id="chipAdlx">
+            <i data-lucide="monitor"></i>
+            <span class="env-k">显卡驱动</span>
+            <strong id="stAdlx">--</strong>
+          </div>
+          <div class="env-chip" id="chipStress">
+            <i data-lucide="flame"></i>
+            <span class="env-k">烤机引擎</span>
+            <strong id="stStress">--</strong>
           </div>
         </div>
 
@@ -127,6 +135,9 @@
           <div class="action-left">
             <span class="status-pill" id="fanCountChip">
               <i data-lucide="fan"></i><span id="fanCountText">0 组通道</span>
+            </span>
+            <span class="status-pill" id="sensorCountChip">
+              <i data-lucide="thermometer"></i><span id="stSensors">0 个温度点</span>
             </span>
           </div>
           <button class="btn btn-primary btn-lg" id="btnNextTo2">
@@ -354,16 +365,16 @@
 
         <div class="live-kpi-row">
           <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="cpu"></i><span>CPU</span></div>
-            <strong id="kpiCpu">--°C / -- MHz</strong>
+            <div class="kpi-head"><i data-lucide="cpu"></i><span>CPU 温度 / 频率 / 功耗</span></div>
+            <strong id="kpiCpu">--°C / -- MHz / --W</strong>
           </div>
           <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="monitor"></i><span>GPU</span></div>
-            <strong id="kpiGpu">--°C / -- MHz</strong>
+            <div class="kpi-head"><i data-lucide="monitor"></i><span>GPU 核心(热) / 频率 / 功耗</span></div>
+            <strong id="kpiGpu">--°C / -- MHz / --W</strong>
           </div>
           <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="volume-2"></i><span>相对增噪</span></div>
-            <strong id="kpiNoise">+0.0 dBA</strong>
+            <div class="kpi-head"><i data-lucide="volume-2"></i><span>相对增噪 / 主板温度</span></div>
+            <strong id="kpiNoise">+0.0 dBA / --°C</strong>
           </div>
           <div class="kpi-tile kpi-action">
             <div class="kpi-head"><i data-lucide="ear"></i><span>听感拐点</span></div>

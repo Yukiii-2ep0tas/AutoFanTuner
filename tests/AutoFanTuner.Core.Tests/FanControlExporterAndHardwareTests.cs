@@ -279,4 +279,37 @@ public class FanControlExporterAndHardwareTests
         Assert.True(res.HighSpeedDbfsA > res.LowSpeedDbfsA);
         Assert.True(res.StepDeltaDb >= 5.0, $"Expected clear full-fan delta >= 5 dBA, got {res.StepDeltaDb}");
     }
+
+    [Fact]
+    public void NormalizeLpcIdentifier_MatchesFanControlV262Paths()
+    {
+        Assert.Equal("/lpc/it8689e/control/4", LhmHardwareBackend.NormalizeLpcIdentifier("/lpc/it8689e/0/control/4"));
+        Assert.Equal("/lpc/it8689e/fan/0", LhmHardwareBackend.NormalizeLpcIdentifier("/lpc/it8689e/0/fan/0"));
+        Assert.Equal("/lpc/it8689e/temperature/2", LhmHardwareBackend.NormalizeLpcIdentifier("/lpc/it8689e/0/temperature/2"));
+        Assert.Equal("/lpc/it8689e/control/5", LhmHardwareBackend.NormalizeLpcIdentifier("/lpc/it8689e/control/5"));
+        Assert.Equal("/amdcpu/0/temperature/10", LhmHardwareBackend.NormalizeLpcIdentifier("/amdcpu/0/temperature/10"));
+    }
+
+    [Fact]
+    public void ExternalStressDiscovery_RunsCleanlyAndReportsEngines()
+    {
+        var st = ExternalStressDiscovery.Discover();
+        Assert.False(string.IsNullOrWhiteSpace(st.CpuEngineLabel));
+        Assert.False(string.IsNullOrWhiteSpace(st.GpuEngineLabel));
+    }
+
+    [Fact]
+    public void AmdAdlxController_SafeInitializeAndReadMetrics_DoesNotCrash()
+    {
+        using var adlx = new AmdAdlxController();
+        bool ok = adlx.TryInitialize();
+        if (ok)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(adlx.GpuName));
+            Assert.StartsWith("ADLX/", adlx.FanControlControlId);
+            var m = adlx.ReadMetrics();
+            Assert.NotNull(m);
+            Assert.True(m!.GpuTempC > 0 && m.GpuTempC < 120, $"Unexpected ADLX GPU temp: {m.GpuTempC}");
+        }
+    }
 }

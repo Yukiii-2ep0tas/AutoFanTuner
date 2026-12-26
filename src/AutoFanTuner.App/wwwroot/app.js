@@ -240,7 +240,16 @@ async function runSystemCheck() {
   document.getElementById("stFc").textContent = report.fanControlFound ? `v${report.fanControlVersion || "OK"}` : "未安装";
   chipFc.className = "env-chip " + (report.fanControlFound ? "ok" : "warn");
 
-  document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
+  const chipAdlx = document.getElementById("chipAdlx");
+  document.getElementById("stAdlx").textContent = report.adlxActive ? "ADLX" : "LHM";
+  chipAdlx.className = "env-chip " + (report.adlxActive ? "ok" : "");
+
+  const chipStress = document.getElementById("chipStress");
+  document.getElementById("stStress").textContent = report.furMarkFound ? "FurMark 2" : "待安装";
+  chipStress.className = "env-chip " + (report.furMarkFound ? "ok" : "warn");
+  document.getElementById("btnInstallFurMark").classList.toggle("hidden", !!report.furMarkFound);
+
+  document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length} 个温度点`;
   setDot("dotStep1", report.isAdmin ? "ok" : "warn");
 
   renderFanList(report.fans || []);
@@ -611,11 +620,16 @@ function updateCalibrationProgress(ev) {
 
   const s = ev.telemetry;
   if (s) {
-    document.getElementById("kpiCpu").textContent = `${s.cpuTempC.toFixed(1)}°C / ${Math.round(s.cpuClockMhz)} MHz`;
-    document.getElementById("kpiGpu").textContent = `${s.gpuTempC.toFixed(1)}°C / ${Math.round(s.gpuClockMhz)} MHz`;
+    const cpuW = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)}W` : "--W";
+    const gpuW = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)}W` : "--W";
+    const gpuHot = s.gpuHotspotC > 1 ? `(${s.gpuHotspotC.toFixed(0)}°)` : "";
+    const boardT = s.vrmOrBoardTempC > 1 ? ` / ${s.vrmOrBoardTempC.toFixed(0)}°C` : "";
+
+    document.getElementById("kpiCpu").textContent = `${s.cpuTempC.toFixed(1)}°C / ${Math.round(s.cpuClockMhz)} MHz / ${cpuW}`;
+    document.getElementById("kpiGpu").textContent = `${s.gpuTempC.toFixed(1)}°C${gpuHot} / ${Math.round(s.gpuClockMhz)} MHz / ${gpuW}`;
     document.getElementById("kpiNoise").textContent = s.audioTonalityDb >= 8
       ? `+${s.audioDeltaDba.toFixed(1)} dBA · 共振 ${Math.round(s.audioPeakHz)}Hz`
-      : `+${s.audioDeltaDba.toFixed(1)} dBA`;
+      : `+${s.audioDeltaDba.toFixed(1)} dBA${boardT}`;
     document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)}°C`;
     document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)}°C`;
     liveChart.push(s.cpuTempC, s.gpuTempC, s.audioDeltaDba);
@@ -810,12 +824,25 @@ document.getElementById("btnOpenTable").addEventListener("click", () => {
 });
 
 // ==================== Wire Buttons & Modals ====================
+document.getElementById("btnInstallFurMark").addEventListener("click", e => {
+  runButtonAction(e.currentTarget, async () => {
+    const res = await rpc("installFurMark");
+    await runSystemCheck();
+    return res;
+  }, {
+    busyText: "安装中...",
+    successTitle: "FurMark 2 已安装",
+    errorTitle: "FurMark 2 安装失败",
+    onSuccess: res => res.message
+  }).catch(() => {});
+});
+
 document.getElementById("btnRescan").addEventListener("click", e => {
   runButtonAction(e.currentTarget, runSystemCheck, {
     busyText: "扫描中...",
     successTitle: "硬件扫描完成",
     errorTitle: "扫描失败",
-    onSuccess: r => `发现 ${r.fans.filter(f => !f.isHidden).length} 组可用风扇通道、${r.tempSensors.length} 个温度传感器。`
+    onSuccess: r => `发现 ${r.fans.filter(f => !f.isHidden).length} 组可用风扇通道、${r.tempSensors.length} 个有效温度点${r.adlxActive ? "，AMD ADLX 已激活" : ""}。`
   }).catch(() => {});
 });
 
