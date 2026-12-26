@@ -308,13 +308,16 @@ public sealed class WebViewBridge : IDisposable
             throw new InvalidOperationException("请先点击左下角「管理员重启」，才能下发风扇转速执行收音校验。");
 
         bool pausedFc = await PauseFanControlIfRunningAsync();
+        _isCalibrating = true;
         try
         {
             var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+            orch.ProgressUpdated += ev => PushEvent("preflightProgress", ev);
             return await orch.RunPreflightAudioCheckAsync(CancellationToken.None);
         }
         finally
         {
+            _isCalibrating = false;
             if (pausedFc) ResumeFanControlIfPaused();
         }
     }

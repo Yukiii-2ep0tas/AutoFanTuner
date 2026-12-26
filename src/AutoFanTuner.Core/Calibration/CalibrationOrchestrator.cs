@@ -92,24 +92,35 @@ public sealed class CalibrationOrchestrator
             return new PreflightAudioResult { Passed = false, Message = "当前未连接任何有效麦克风信号，请先开启手机或本机收音。" };
         }
 
-        var testFan = activeFans.FirstOrDefault(f => f.Role == FanRole.GpuFan) ?? activeFans[0];
-        _log.Info("Preflight", $"开始 5 秒收音校验，测试通道: [{testFan.Name}]");
+        _log.Info("Preflight", $"开始全扇收音校验 (100% 保持 5s -> 20% 保持 5s)，参与通道数: {activeFans.Count}");
 
         try
         {
-            var lowCmds = activeFans.ToDictionary(f => f.Id, _ => 25f);
-            await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
-            await DelayScaledAsync(1800, ct);
-            var lowDb = await SampleAudioOnlyDbfsAsync(1200, "收音校验 · 低速采样", 25, ct);
+            // 1. Ramp ALL unlocked fans to 100% and verify RPM reaches full speed plateau
+            var fullCmds = activeFans.ToDictionary(f => f.Id, _ => 100f);
+            Emit("收音校验", "拉升全部可控风扇至 100%...", 10, conv: "100% 加速中");
+            await _hw.SetAllFanSpeedsAsync(fullCmds, ct);
+            double fullTotalRpm = await WaitForFansRpmSettledAsync(activeFans, "100% 加速到位", 15, ct);
+            _log.Info("Preflight", $"全部可控风扇已达 100% 稳态，总转速={fullTotalRpm:F0} RPM，开始保持 5 秒采样");
 
-            var highCmds = new Dictionary<string, float>(lowCmds) { [testFan.Id] = 85f };
-            await _hw.SetAllFanSpeedsAsync(highCmds, ct);
-            await DelayScaledAsync(1800, ct);
-            var highDb = await SampleAudioOnlyDbfsAsync(1200, "收音校验 · 高速采样", 75, ct);
+            // Hold 100% for a full 5 seconds while sampling audio in memory (zero hardware poll spam)
+            double highDb = await SampleAudioHoldWithProgressAsync(5000, "100% 满载保持采样", 25, 50, ct);
+
+            // 2. Drop ALL unlocked fans to 20% and verify RPM spins down cleanly
+            var lowCmds = activeFans.ToDictionary(f => f.Id, _ => 20f);
+            Emit("收音校验", "回落全部可控风扇至 20%...", 55, conv: "20% 降速中");
+            await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
+            double lowTotalRpm = await WaitForFansRpmSettledAsync(activeFans, "20% 降速到位", 65, ct);
+            _log.Info("Preflight", $"全部可控风扇已达 20% 稳态，总转速={lowTotalRpm:F0} RPM，开始保持 5 秒采样");
+
+            // Hold 20% for a full 5 seconds while sampling audio
+            double lowDb = await SampleAudioHoldWithProgressAsync(5000, "20% 低速保持采样", 70, 98, ct);
 
             double delta = highDb - lowDb;
-            bool passed = delta >= 1.5;
-            _log.Info("Preflight", $"收音校验完成: Low={lowDb:F1} dBFS(A), High={highDb:F1} dBFS(A), Delta={delta:F1} dB, Passed={passed}");
+            bool passed = delta >= 2.0;
+            _log.Info("Preflight", $"全扇收音校验完成: 100%={highDb:F1} dBFS(A) ({fullTotalRpm:F0} RPM), 20%={lowDb:F1} dBFS(A) ({lowTotalRpm:F0} RPM), Delta={delta:F1} dBA, Passed={passed}");
+
+            Emit("收音校验", passed ? $"校验通过 (+{delta:F1} dBA)" : $"变化偏弱 (+{delta:F1} dBA)", 100, conv: passed ? "通过" : "偏弱");
 
             return new PreflightAudioResult
             {
@@ -118,14 +129,91 @@ public sealed class CalibrationOrchestrator
                 HighSpeedDbfsA = Math.Round(highDb, 1),
                 StepDeltaDb = Math.Round(delta, 1),
                 Message = passed
-                    ? $"校验通过：[{testFan.Name}] 从 25% 拉升至 85%，麦克风清晰捕捉到 +{delta:F1} dBA 增量。"
-                    : $"校验未达预期（仅变化 {delta:F1} dBA）：请确认麦克风靠近机箱或未触发手机强制降噪。"
+                    ? $"校验通过：全扇 100% ({highDb:F1} dBFS) 与 20% ({lowDb:F1} dBFS) 声压差 +{delta:F1} dBA，麦克风收音灵敏有效。"
+                    : $"校验未达预期：全扇 100% ({highDb:F1} dBFS) 与 20% ({lowDb:F1} dBFS) 仅差 {delta:F1} dBA。请确认麦克风靠近机箱、未静音或未触发系统强制降噪。"
             };
         }
         finally
         {
             await _hw.RestoreDefaultsAsync();
         }
+    }
+
+    private async Task<double> WaitForFansRpmSettledAsync(
+        List<FanControlChannel> fans,
+        string phaseLabel,
+        double pct,
+        CancellationToken ct)
+    {
+        if (_fastSimulationTiming)
+        {
+            await Task.Delay(60, ct);
+            var s = _hw.SampleTelemetry();
+            return fans.Sum(f => s.FanRpms.TryGetValue(f.Id, out var r) ? r : 0);
+        }
+
+        // Wait at least 1.5s for PWM response, then poll every 750ms until total RPM stabilizes (<3.5% delta) or 5.5s max
+        await Task.Delay(1500, ct);
+        double prevTotal = -1;
+        double latestTotal = 0;
+        var sw = Stopwatch.StartNew();
+
+        while (sw.ElapsedMilliseconds < 4000)
+        {
+            ct.ThrowIfCancellationRequested();
+            var snap = _hw.SampleTelemetry();
+            latestTotal = fans.Sum(f => snap.FanRpms.TryGetValue(f.Id, out var r) ? r : 0);
+            Emit("收音校验", $"{phaseLabel} (当前总转速 {latestTotal:F0} RPM)", pct, snap, phaseLabel);
+
+            // If no RPM sensors report > 0, fall back to a clean 2.5s settle delay
+            if (latestTotal < 100)
+            {
+                await Task.Delay(1000, ct);
+                break;
+            }
+
+            if (prevTotal > 0)
+            {
+                double relChange = Math.Abs(latestTotal - prevTotal) / Math.Max(prevTotal, 100.0);
+                if (relChange < 0.035) break;
+            }
+
+            prevTotal = latestTotal;
+            await Task.Delay(750, ct);
+        }
+
+        return latestTotal;
+    }
+
+    private async Task<double> SampleAudioHoldWithProgressAsync(
+        int holdMs,
+        string label,
+        double pctStart,
+        double pctEnd,
+        CancellationToken ct)
+    {
+        int scaled = _fastSimulationTiming ? 120 : holdMs;
+        int interval = _fastSimulationTiming ? 20 : 200;
+        int steps = Math.Max(5, scaled / interval);
+        var vals = new List<double>(steps);
+        var sw = Stopwatch.StartNew();
+
+        for (int i = 0; i < steps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(interval, ct);
+            double db = ReadAudioDbfsOnly();
+            vals.Add(db);
+
+            double frac = (i + 1.0) / steps;
+            double sec = Math.Min(holdMs / 1000.0, sw.Elapsed.TotalSeconds);
+            Emit("收音校验", $"{label} ({sec:F1}s / {holdMs / 1000.0:F0}s) · {db:F1} dBFS(A)",
+                pctStart + (pctEnd - pctStart) * frac, conv: $"{label} {sec:F0}/{holdMs / 1000.0:F0}s");
+        }
+
+        vals.Sort();
+        int trim = vals.Count >= 6 ? Math.Max(1, vals.Count / 8) : 0;
+        return vals.Skip(trim).Take(vals.Count - 2 * trim).Average();
     }
 
     public async Task<CalibrationProfile> RunFullCalibrationAsync(

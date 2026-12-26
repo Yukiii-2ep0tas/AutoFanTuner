@@ -117,6 +117,12 @@ function handleBackendEvent(name, data) {
     updateLiveHardware(data);
   } else if (name === "audioMeter") {
     updateAudioMeter(data);
+  } else if (name === "preflightProgress") {
+    const badge = document.getElementById("preflightBadge");
+    badge.className = "status-pill info";
+    badge.innerHTML = `<i data-lucide="activity"></i><span>${escapeHtml(data.message || data.convergenceStatus || "校验中")}</span>`;
+    badge.classList.remove("hidden");
+    renderIcons();
   } else if (name === "calibrationProgress") {
     updateCalibrationProgress(data);
   } else if (name === "calibrationCompleted") {
@@ -525,7 +531,7 @@ document.getElementById("btnPreflight").addEventListener("click", e => {
     }
     return res;
   }, {
-    busyText: "校验中(5秒)...",
+    busyText: "校验中...",
     successTitle: "收音校验通过",
     errorTitle: "收音校验失败",
     onSuccess: res => res ? res.message : null

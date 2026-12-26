@@ -264,4 +264,19 @@ public class FanControlExporterAndHardwareTests
             if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task PreflightAudioCheck_RampsAllFans100Then20AndMeasuresClearDelta()
+    {
+        using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(sim, audio: null, cpu, gpu, fastSimulationTiming: true);
+
+        var res = await orch.RunPreflightAudioCheckAsync(CancellationToken.None);
+        Assert.True(res.Passed, res.Message);
+        Assert.True(res.HighSpeedDbfsA > res.LowSpeedDbfsA);
+        Assert.True(res.StepDeltaDb >= 5.0, $"Expected clear full-fan delta >= 5 dBA, got {res.StepDeltaDb}");
+    }
 }
