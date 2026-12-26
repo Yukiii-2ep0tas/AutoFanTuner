@@ -1,4 +1,4 @@
-// AutoFan Tuner — Desktop WebView2 UI Controller & Native WebRTC PC Peer
+// AutoFan Tuner — Clean Visual-Flow UI Controller (Zero Emoji, Lucide Vector Icons)
 
 const rpcPending = new Map();
 let rpcSeq = 1;
@@ -9,6 +9,12 @@ function rpc(action, payload = {}) {
     rpcPending.set(id, { resolve, reject });
     window.chrome.webview.postMessage({ id, action, payload });
   });
+}
+
+function renderIcons() {
+  if (window.lucide && typeof window.lucide.createIcons === "function") {
+    window.lucide.createIcons();
+  }
 }
 
 const state = {
@@ -66,127 +72,137 @@ function handleBackendEvent(name, data) {
     state.currentOpt = data.defaultResult;
     state.activePreset = "Balanced";
     setCalibratingUi(false);
-    showToast("全自动标定完成！已生成最优三档曲线。", "ok");
+    setPipelineStage(4);
+    setDot("dotStep3", "ok");
+    setDot("dotStep4", "ok");
+    document.getElementById("btnGoResults").classList.remove("hidden");
+    showToast("测算完成，已生成三档优化曲线", "ok");
     goStep(4);
     applyPresetUi("Balanced", false);
     renderOptimizationResult(state.currentOpt);
   } else if (name === "calibrationAborted") {
     state.isCalibrating = false;
     setCalibratingUi(false);
-    document.getElementById("calStageBadge").textContent = "已中止";
+    setDot("dotStep3", "warn");
     document.getElementById("calStatusMsg").textContent = data.reason;
     showToast(data.reason, "error");
   }
 }
 
+function setDot(id, cls) {
+  const el = document.getElementById(id);
+  if (el) el.className = "tl-dot " + (cls || "");
+}
+
 // ==================== Navigation ====================
 function goStep(n) {
   state.step = n;
-  document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.getElementById(`step-${n}`).classList.add("active");
-  document.querySelectorAll(".step-item").forEach(btn => {
+  document.querySelectorAll(".tl-step").forEach(btn => {
     const s = Number(btn.dataset.step);
     btn.classList.toggle("active", s === n);
     btn.classList.toggle("done", s < n);
   });
-  if (n === 4 && state.currentOpt) {
-    setTimeout(() => curveChart.render(getSelectedPlan()), 30);
-  }
+  if (n === 3) setTimeout(() => liveChart.draw(), 30);
+  if (n === 4 && state.currentOpt) setTimeout(() => curveChart.render(getSelectedPlan()), 30);
 }
 
-document.querySelectorAll(".step-item").forEach(btn => {
+document.querySelectorAll(".tl-step").forEach(btn => {
   btn.addEventListener("click", () => {
     const target = Number(btn.dataset.step);
     if (target === 4 && !state.profile) {
-      showToast("请先完成一次标定（或用仿真模式跑一遍），再查看曲线结果。", "info");
+      showToast("请先完成第 3 步测算", "info");
       return;
     }
     goStep(target);
   });
 });
 
-// ==================== Step 1: Hardware Check ====================
+// ==================== Step 1: Hardware ====================
 async function runSystemCheck(modeOverride = null) {
   try {
     const report = await rpc("systemCheck", modeOverride ? { mode: modeOverride } : {});
     state.report = report;
 
-    document.getElementById("backendSelect").value = report.activeBackend;
-    const pill = document.getElementById("backendPill");
-    const modeLabel = {
-      CoDriveFanControl: "FanControl 协同驱动",
-      DirectLhm: "LHM + PawnIO 直驱",
-      Simulated: "内置物理仿真模式"
-    }[report.activeBackend] || report.activeBackend;
-    pill.textContent = modeLabel;
-    pill.className = "pill " + (report.activeBackend === "Simulated" ? "pill-warn" : "pill-ok");
+    document.querySelectorAll("#backendSegment .seg-btn").forEach(b => {
+      b.classList.toggle("active", b.dataset.mode === report.activeBackend);
+    });
 
-    document.getElementById("stAdmin").textContent = report.isAdmin ? "✅ 管理员" : "⚠️ 标准用户";
+    const chipAdmin = document.getElementById("chipAdmin");
+    document.getElementById("stAdmin").textContent = report.isAdmin ? "管理员" : "标准用户";
+    chipAdmin.className = "env-chip " + (report.isAdmin ? "ok" : "warn");
     document.getElementById("btnAdmin").classList.toggle("hidden", report.isAdmin);
-    document.getElementById("stPawn").textContent = report.pawnIoInstalled ? `✅ 已安装 (${report.pawnIoVersion || "OK"})` : "⚠️ 未检测到";
-    document.getElementById("stFc").textContent = report.fanControlFound
-      ? `✅ v${report.fanControlVersion || "?"} (${report.fanControlRunning ? "运行中" : "未运行"})`
-      : "未检测到安装";
 
-    const warnBox = document.getElementById("warningsBox");
-    if (report.warnings && report.warnings.length > 0) {
-      warnBox.innerHTML = report.warnings.map(w => `<div>• ${escapeHtml(w)}</div>`).join("");
-      warnBox.classList.remove("hidden");
-    } else {
-      warnBox.classList.add("hidden");
-    }
+    const chipPawn = document.getElementById("chipPawn");
+    document.getElementById("stPawn").textContent = report.pawnIoInstalled ? (report.pawnIoVersion || "已就绪") : "未安装";
+    chipPawn.className = "env-chip " + (report.pawnIoInstalled ? "ok" : "warn");
+
+    const chipFc = document.getElementById("chipFc");
+    document.getElementById("stFc").textContent = report.fanControlFound ? `v${report.fanControlVersion || "OK"}` : "未检测到";
+    chipFc.className = "env-chip " + (report.fanControlFound ? "ok" : "warn");
+
+    document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
+    setDot("dotStep1", report.activeBackend === "Simulated" || report.isAdmin ? "ok" : "warn");
 
     renderFanList(report.fans || []);
-    document.getElementById("sensorSummaryText").textContent =
-      `已发现 ${(report.tempSensors || []).length} 个温度传感器 · ${(report.audioDevices || []).length} 个本机麦克风`;
 
-    // Populate WASAPI dropdown
     const sel = document.getElementById("wasapiSelect");
     sel.innerHTML = (report.audioDevices || []).length
       ? report.audioDevices.map(d => `<option value="${escapeHtml(d.id)}" ${d.isDefault ? "selected" : ""}>${escapeHtml(d.name)}</option>`).join("")
       : `<option value="">未检测到本机麦克风</option>`;
   } catch (err) {
-    showToast("硬件体检失败: " + err.message, "error");
+    showToast("硬件检测失败：" + err.message, "error");
   }
 }
 
 function renderFanList(fans) {
   const visible = fans.filter(f => !f.isHidden);
-  document.getElementById("fanCountBadge").textContent = `${visible.length} 组`;
+  document.getElementById("fanCountText").textContent = `${visible.length} 组通道`;
   const host = document.getElementById("fanList");
   if (visible.length === 0) {
-    host.innerHTML = `<div class="card muted">未发现可用风扇通道。请尝试以管理员身份重启，或切换至「内置物理仿真体验」预览流程。</div>`;
+    host.innerHTML = `<div class="connect-box empty-state"><i data-lucide="fan"></i><strong>未发现可用风扇</strong></div>`;
+    renderIcons();
     return;
   }
 
   host.innerHTML = visible.map(f => {
-    const roleTag = f.role === "Pump"
-      ? `<span class="pill pill-warn">💧 水泵保护</span>`
-      : f.role === "GpuFan"
-        ? `<span class="pill pill-info">🎮 显卡风扇</span>`
-        : `<span class="pill pill-ok">🌀 机箱/冷排</span>`;
+    const iconName = f.role === "Pump" ? "droplets" : f.role === "GpuFan" ? "monitor" : "fan";
+    const roleLabel = f.role === "Pump" ? "水泵" : f.role === "GpuFan" ? "显卡" : "风扇";
+    const roleCls = f.role === "Pump" ? "warn" : f.role === "GpuFan" ? "info" : "ok";
 
     return `
       <div class="fan-card ${f.isLocked ? "locked" : ""}" data-fan-id="${escapeHtml(f.id)}">
-        <div class="fan-card-top">
-          <div>
-            <div class="fan-name">${escapeHtml(f.name)}</div>
-            <div class="fan-id mono">${escapeHtml(f.fanControlId)}</div>
+        <div class="fan-head">
+          <div class="fan-icon"><i data-lucide="${iconName}"></i></div>
+          <div class="fan-title" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+          <span class="status-pill ${roleCls}">${roleLabel}</span>
+        </div>
+        <div class="fan-nums">
+          <div class="fan-num-col">
+            <span>转速</span>
+            <strong class="fan-rpm">${Math.round(f.currentRpm || 0)}</strong>
           </div>
-          ${roleTag}
+          <div class="fan-num-col">
+            <span>占空比</span>
+            <strong class="fan-pct">${Math.round(f.currentPercent || 0)}%</strong>
+          </div>
         </div>
-        <div class="fan-metrics">
-          <span>转速：<strong class="fan-rpm">${Math.round(f.currentRpm || 0)}</strong> RPM</span>
-          <span>当前：<strong class="fan-pct">${Math.round(f.currentPercent || 0)}</strong>%</span>
-        </div>
-        <div class="fan-lock-row">
-          <span class="small muted">${escapeHtml(f.lockReason || (f.isLocked ? "已锁定保护" : "参与全自动拟合"))}</span>
-          <button class="btn btn-sm ${f.isLocked ? "btn-warn" : "btn-ghost"} btn-toggle-lock" data-id="${escapeHtml(f.id)}" data-locked="${f.isLocked}">
-            ${f.isLocked ? "🔒 解锁" : "🔓 锁定"}
+        <div class="fan-foot">
+          <span class="status-pill ${f.isLocked ? "warn" : "ok"}">
+            <i data-lucide="${f.isLocked ? "lock" : "check"}"></i>
+            <span>${f.isLocked ? "锁定保护" : "参与调优"}</span>
+          </span>
+          <button class="btn btn-sm ${f.isLocked ? "btn-warn" : "btn-ghost"} btn-toggle-lock"
+                  data-id="${escapeHtml(f.id)}" data-locked="${f.isLocked}">
+            <i data-lucide="${f.isLocked ? "unlock" : "lock"}"></i>
+            <span>${f.isLocked ? "解锁" : "锁定"}</span>
           </button>
         </div>
       </div>`;
   }).join("");
+
+  renderIcons();
 
   host.querySelectorAll(".btn-toggle-lock").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -194,10 +210,7 @@ function renderFanList(fans) {
       const nextLock = btn.dataset.locked !== "true";
       await rpc("setFanLocked", { fanId: id, isLocked: nextLock });
       const fan = state.report.fans.find(x => x.id === id);
-      if (fan) {
-        fan.isLocked = nextLock;
-        fan.lockReason = nextLock ? "用户手动锁定保护" : null;
-      }
+      if (fan) fan.isLocked = nextLock;
       renderFanList(state.report.fans);
     });
   });
@@ -206,8 +219,8 @@ function renderFanList(fans) {
 function updateLiveHardware(data) {
   const s = data.snap;
   if (!s) return;
-  document.getElementById("stLiveTemp").textContent =
-    `CPU ${s.cpuTempC ? s.cpuTempC.toFixed(1) : "-"}°C · GPU ${s.gpuTempC ? s.gpuTempC.toFixed(1) : "-"}°C`;
+  document.getElementById("railCpuTemp").textContent = s.cpuTempC ? `${s.cpuTempC.toFixed(1)}°C` : "--°C";
+  document.getElementById("railGpuTemp").textContent = s.gpuTempC ? `${s.gpuTempC.toFixed(1)}°C` : "--°C";
 
   (data.fans || []).forEach(f => {
     const card = document.querySelector(`.fan-card[data-fan-id="${CSS.escape(f.id)}"]`);
@@ -215,7 +228,7 @@ function updateLiveHardware(data) {
       const rpmEl = card.querySelector(".fan-rpm");
       const pctEl = card.querySelector(".fan-pct");
       if (rpmEl) rpmEl.textContent = Math.round(f.currentRpm || 0);
-      if (pctEl) pctEl.textContent = Math.round(f.currentPercent || 0);
+      if (pctEl) pctEl.textContent = `${Math.round(f.currentPercent || 0)}%`;
     }
   });
 
@@ -224,15 +237,19 @@ function updateLiveHardware(data) {
       dbfsA: s.audioDbfsA,
       peakFrequencyHz: s.audioPeakHz,
       tonalityProminenceDb: s.audioTonalityDb,
-      source: "内置声学仿真源"
+      source: "内置仿真声源"
     });
   }
 }
 
-// ==================== Step 2: Audio Setup & Native WebRTC PC Peer ====================
-document.querySelectorAll(".tab-btn").forEach(btn => {
+document.querySelectorAll("#backendSegment .seg-btn").forEach(btn => {
+  btn.addEventListener("click", () => runSystemCheck(btn.dataset.mode));
+});
+
+// ==================== Step 2: Audio & WebRTC PC Peer ====================
+document.querySelectorAll(".source-card").forEach(btn => {
   btn.addEventListener("click", async () => {
-    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".source-card").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".audio-pane").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
     const mode = btn.dataset.audio;
@@ -242,21 +259,29 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     if (mode === "none") {
       stopWebRtcSession();
       await rpc("selectAudio", { mode: "none" });
-      document.getElementById("audioSourcePill").textContent = "无麦经验估算";
+      setAudioPill("volume-x", "转速估算", "info");
+      setDot("dotStep2", "ok");
     }
   });
 });
+
+function setAudioPill(icon, text, cls) {
+  const pill = document.getElementById("audioSourcePill");
+  pill.className = "status-pill " + (cls || "");
+  pill.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(text)}</span>`;
+  renderIcons();
+}
 
 document.getElementById("btnStartWasapi").addEventListener("click", async () => {
   try {
     stopWebRtcSession();
     const deviceId = document.getElementById("wasapiSelect").value;
     const res = await rpc("selectAudio", { mode: "wasapi", deviceId });
-    document.getElementById("audioSourcePill").textContent = res.sourceName;
-    document.getElementById("audioSourcePill").className = "pill pill-ok";
-    showToast("已开启电脑本机麦克风收音！", "ok");
+    setAudioPill("mic", res.sourceName, "ok");
+    setDot("dotStep2", "ok");
+    showToast("本机麦克风已开启", "ok");
   } catch (err) {
-    showToast("开启本机麦克风失败: " + err.message, "error");
+    showToast("开启失败：" + err.message, "error");
   }
 });
 
@@ -266,22 +291,21 @@ document.getElementById("btnStartLan").addEventListener("click", async () => {
     const res = await rpc("selectAudio", { mode: "mobile-lan" });
     document.getElementById("lanQrContainer").innerHTML = res.qrSvg;
     document.getElementById("lanQrUrl").textContent = res.url;
-    document.getElementById("lanInfoText").innerHTML =
-      `已监听局域网 <code>${escapeHtml(res.url)}</code> · iOS 证书下载：<code>${escapeHtml(res.certUrl)}</code>`;
+    document.getElementById("lanCertText").textContent = res.certUrl;
     const certLink = document.getElementById("lanCertLink");
     certLink.href = res.certUrl;
     certLink.classList.remove("hidden");
-    showToast("本地局域网 HTTPS 服务已启动，请手机扫码。", "ok");
+    setAudioPill("wifi", "等待扫码", "info");
+    showToast("本地 HTTPS 已启动", "ok");
   } catch (err) {
-    showToast("启动本地 HTTPS 服务失败: " + err.message, "error");
+    showToast("启动失败：" + err.message, "error");
   }
 });
 
-// Native WebView2 Chromium WebRTC PC Peer + WSS fallback for EdgeOne Pages / Tencent Cloud Docker
 document.getElementById("btnConnectCloud").addEventListener("click", async () => {
   const relayUrl = document.getElementById("cloudRelayInput").value.trim().replace(/\/+$/, "");
   if (!relayUrl || !relayUrl.startsWith("https://")) {
-    showToast("请先输入有效的 https:// 采音页地址（如 EdgeOne Pages 或自建腾讯云 HTTPS 域名）。", "error");
+    showToast("请输入有效的 https:// 服务地址", "error");
     return;
   }
   localStorage.setItem("autofan_relay_url", relayUrl);
@@ -290,17 +314,17 @@ document.getElementById("btnConnectCloud").addEventListener("click", async () =>
     stopWebRtcSession();
     const res = await rpc("selectAudio", { mode: "mobile-cloud", relayUrl });
     document.getElementById("cloudQrContainer").innerHTML = res.qrSvg;
+    document.getElementById("cloudRoomCode").textContent = res.roomId;
     document.getElementById("cloudQrUrl").textContent = res.url;
-    document.getElementById("cloudRoomInfo").textContent = `房间号：${res.roomId} · 等待手机扫码握手...`;
     await startPcWebRtcPeer(relayUrl, res.roomId);
   } catch (err) {
-    showToast("初始化扫码会话失败: " + err.message, "error");
+    showToast("生成扫码失败：" + err.message, "error");
   }
 });
 
 async function startPcWebRtcPeer(relayUrl, roomId) {
   const statusEl = document.getElementById("rtcStatusText");
-  statusEl.textContent = "正在创建 WebRTC 局域网通道...";
+  statusEl.textContent = "创建通道中";
 
   const pc = new RTCPeerConnection({
     iceServers: [{ urls: "stun:stun.qq.com:3478" }, { urls: "stun:stun.l.google.com:19302" }]
@@ -309,16 +333,17 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
 
   const dc = pc.createDataChannel("autofan-metrics", { ordered: false, maxRetransmits: 0 });
   dc.onopen = () => {
-    statusEl.textContent = "✅ 已直连（WebRTC 局域网 P2P）";
+    statusEl.textContent = "WebRTC 直连";
     statusEl.style.color = "#34d399";
-    showToast("手机已通过 WebRTC P2P 直连电脑！", "ok");
+    setAudioPill("smartphone", "手机 P2P 直连", "ok");
+    setDot("dotStep2", "ok");
+    showToast("手机已直连电脑", "ok");
   };
   dc.onmessage = ev => handleIncomingMobilePacket(ev.data, "WebRTC P2P");
 
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
 
-  // Wait briefly for local host ICE candidates to gather
   await new Promise(r => {
     if (pc.iceGatheringState === "complete") return r();
     const timer = setTimeout(r, 1500);
@@ -327,20 +352,19 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
     };
   });
 
-  // Post Offer to signaling endpoint (supported by both EdgeOne Pages Function & relay-docker)
   try {
     await fetch(`${relayUrl}/api/signal?room=${encodeURIComponent(roomId)}&role=pc`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sdp: pc.localDescription })
     });
-    statusEl.textContent = "等待手机扫码授权麦克风...";
-  } catch (e) {
-    statusEl.textContent = "⚠️ 无法访问信令地址（请检查 HTTPS 域名是否已部署）";
+    statusEl.textContent = "等待扫码";
+  } catch {
+    statusEl.textContent = "信令不可达";
+    statusEl.style.color = "#fbbf24";
     return;
   }
 
-  // Also open optional WSS fallback if self-hosted Docker relay supports /ws
   try {
     const wsUrl = relayUrl.replace(/^https:/, "wss:") + `/ws?room=${encodeURIComponent(roomId)}&role=pc`;
     const ws = new WebSocket(wsUrl);
@@ -350,7 +374,6 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
     };
   } catch { }
 
-  // Poll for phone Answer
   state.rtcPollTimer = setInterval(async () => {
     if (!state.rtcPeer || state.rtcPeer.remoteDescription) return;
     try {
@@ -360,7 +383,7 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
         if (data && data.sdp) {
           await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
           clearInterval(state.rtcPollTimer);
-          statusEl.textContent = "握手完成，建立数据通道中...";
+          statusEl.textContent = "握手中";
         }
       }
     } catch { }
@@ -382,39 +405,43 @@ function stopWebRtcSession() {
 
 function updateAudioMeter(sample) {
   const db = Number(sample.dbfsA ?? -70);
-  document.getElementById("meterDbfs").textContent = db.toFixed(1);
-  document.getElementById("meterPeakHz").textContent = Math.round(sample.peakFrequencyHz || 0);
-  document.getElementById("meterTonality").textContent = Number(sample.tonalityProminenceDb || 0).toFixed(1);
-  const pct = Math.max(2, Math.min(100, ((db + 70) / 60) * 100));
+  document.getElementById("meterDbfs").innerHTML = `${db.toFixed(1)} <small>dBFS(A)</small>`;
+  document.getElementById("meterPeakHz").innerHTML = `${Math.round(sample.peakFrequencyHz || 0)} <small>Hz</small>`;
+  document.getElementById("meterTonality").innerHTML = `${Number(sample.tonalityProminenceDb || 0).toFixed(1)} <small>dB</small>`;
+  const pct = Math.max(3, Math.min(100, ((db + 70) / 60) * 100));
   document.getElementById("meterBarFill").style.width = `${pct}%`;
 
-  const pill = document.getElementById("audioSourcePill");
   if (sample.source) {
-    pill.textContent = sample.source;
-    pill.className = "pill pill-ok";
+    setAudioPill("mic", sample.source, "ok");
+    setDot("dotStep2", "ok");
   }
 }
 
 document.getElementById("btnPreflight").addEventListener("click", async () => {
-  const msgEl = document.getElementById("preflightMsg");
-  msgEl.textContent = "正在切换测试风扇转速并监测麦克风阶跃响应（约 5 秒）...";
+  const badge = document.getElementById("preflightBadge");
+  badge.className = "status-pill info";
+  badge.innerHTML = `<i data-lucide="loader-2"></i><span>检测中</span>`;
+  badge.classList.remove("hidden");
+  renderIcons();
+
   try {
     const res = await rpc("preflightAudio");
-    msgEl.textContent = res.message;
-    msgEl.style.color = res.passed ? "#34d399" : "#fbbf24";
-    showToast(res.message, res.passed ? "ok" : "error");
+    badge.className = "status-pill " + (res.passed ? "ok" : "warn");
+    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 (+${res.stepDeltaDb} dBA)` : `变化偏弱 (+${res.stepDeltaDb} dBA)`}</span>`;
+    renderIcons();
   } catch (err) {
-    msgEl.textContent = "质检失败: " + err.message;
-    showToast(err.message, "error");
+    badge.className = "status-pill danger";
+    badge.innerHTML = `<i data-lucide="x-circle"></i><span>${escapeHtml(err.message)}</span>`;
+    renderIcons();
   }
 });
 
-// ==================== Step 3: Adaptive Calibration ====================
-document.querySelectorAll(".speed-card").forEach(card => {
-  card.addEventListener("click", () => {
-    document.querySelectorAll(".speed-card").forEach(c => c.classList.remove("active"));
-    card.classList.add("active");
-    state.speedMode = card.dataset.speed;
+// ==================== Step 3: Calibration ====================
+document.querySelectorAll("#speedSegment .seg-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#speedSegment .seg-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.speedMode = btn.dataset.speed;
   });
 });
 
@@ -423,66 +450,83 @@ document.getElementById("btnStartCal").addEventListener("click", async () => {
     liveChart.reset();
     state.isCalibrating = true;
     setCalibratingUi(true);
+    setPipelineStage(1);
+    setDot("dotStep3", "active");
     await rpc("startCalibration", { speedMode: state.speedMode });
   } catch (err) {
     state.isCalibrating = false;
     setCalibratingUi(false);
-    showToast("无法启动标定: " + err.message, "error");
+    showToast("启动失败：" + err.message, "error");
   }
 });
 
-document.getElementById("btnEmergencyStop").addEventListener("click", () => {
-  rpc("stopCalibration");
-});
-
+document.getElementById("btnEmergencyStop").addEventListener("click", () => rpc("stopCalibration"));
 document.getElementById("btnMarkAnnoyed").addEventListener("click", () => {
   rpc("markAnnoyed");
-  showToast("已记录当前风扇主观听感拐点！", "ok");
+  showToast("已记录听感拐点", "ok");
 });
 
 function setCalibratingUi(running) {
+  document.getElementById("btnStartCal").classList.toggle("hidden", running);
   document.getElementById("btnEmergencyStop").classList.toggle("hidden", !running);
-  document.getElementById("btnStartCal").disabled = running;
   document.getElementById("btnMarkAnnoyed").disabled = !running;
   document.getElementById("btnBackTo2").disabled = running;
 }
 
+function setPipelineStage(stageNum) {
+  [1, 2, 3].forEach(i => {
+    const el = document.getElementById(`pipe${i}`);
+    el.classList.toggle("active", i === stageNum);
+    el.classList.toggle("done", i < stageNum);
+  });
+}
+
 function updateCalibrationProgress(ev) {
-  document.getElementById("calStageBadge").textContent = ev.stage || "运行中";
+  const st = ev.stage || "";
+  if (st.includes("1/3")) setPipelineStage(1);
+  else if (st.includes("2/3")) setPipelineStage(2);
+  else if (st.includes("3/3")) setPipelineStage(3);
+
   document.getElementById("calStatusMsg").textContent = ev.message || "";
   document.getElementById("calPercentText").textContent = `${Math.round(ev.overallPercent || 0)}%`;
   document.getElementById("calProgressFill").style.width = `${ev.overallPercent || 0}%`;
 
-  const conv = document.getElementById("calConvBadge");
   if (ev.convergenceStatus) {
-    conv.textContent = ev.convergenceStatus;
-    conv.className = "pill pill-ok";
+    const conv = document.getElementById("calConvBadge");
+    conv.className = "status-pill ok";
+    conv.innerHTML = `<i data-lucide="activity"></i><span>${escapeHtml(ev.convergenceStatus)}</span>`;
+    renderIcons();
   }
 
   const s = ev.telemetry;
   if (s) {
     document.getElementById("kpiCpu").textContent = `${s.cpuTempC.toFixed(1)}°C / ${Math.round(s.cpuClockMhz)} MHz`;
     document.getElementById("kpiGpu").textContent = `${s.gpuTempC.toFixed(1)}°C / ${Math.round(s.gpuClockMhz)} MHz`;
-    document.getElementById("kpiNoise").textContent = `+${s.audioDeltaDba.toFixed(1)} dBA` +
-      (s.audioTonalityDb >= 8 ? ` ⚠️ 共振 ${Math.round(s.audioPeakHz)}Hz` : "");
+    document.getElementById("kpiNoise").textContent = s.audioTonalityDb >= 8
+      ? `+${s.audioDeltaDba.toFixed(1)} dBA · 共振 ${Math.round(s.audioPeakHz)}Hz`
+      : `+${s.audioDeltaDba.toFixed(1)} dBA`;
+    document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)}°C`;
+    document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)}°C`;
     liveChart.push(s.cpuTempC, s.gpuTempC, s.audioDeltaDba);
   }
 }
 
-// ==================== Step 4: Optimization & Export ====================
+// ==================== Step 4: Curves & Export ====================
 const presetDefaults = {
   Quiet: { noise: 18, temp: 22 },
   Balanced: { noise: 48, temp: 60 },
   Performance: { noise: 85, temp: 94 }
 };
 
-document.querySelectorAll(".preset-card").forEach(card => {
-  card.addEventListener("click", () => applyPresetUi(card.dataset.preset, true));
+document.querySelectorAll("#presetSegment .seg-btn").forEach(btn => {
+  btn.addEventListener("click", () => applyPresetUi(btn.dataset.preset, true));
 });
 
 function applyPresetUi(preset, triggerSolve) {
   state.activePreset = preset;
-  document.querySelectorAll(".preset-card").forEach(c => c.classList.toggle("active", c.dataset.preset === preset));
+  document.querySelectorAll("#presetSegment .seg-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.preset === preset);
+  });
   const def = presetDefaults[preset];
   if (def) {
     state.noiseTol = def.noise / 100;
@@ -509,7 +553,7 @@ function applyPresetUi(preset, triggerSolve) {
 
     if (id !== "slAmbOffset") {
       state.activePreset = "Custom";
-      document.querySelectorAll(".preset-card").forEach(c => c.classList.remove("active"));
+      document.querySelectorAll("#presetSegment .seg-btn").forEach(b => b.classList.remove("active"));
     }
     solveNow(true);
   });
@@ -528,18 +572,17 @@ async function solveNow(overrideSliders) {
     state.currentOpt = opt;
     renderOptimizationResult(opt);
   } catch (err) {
-    showToast("重新拟合失败: " + err.message, "error");
+    showToast("拟合失败：" + err.message, "error");
   }
 }
 
 function renderOptimizationResult(opt) {
   if (!opt) return;
   document.getElementById("outTemp").textContent =
-    `CPU ${opt.estimatedFullLoadCpuTempC.toFixed(1)}°C / GPU ${opt.estimatedFullLoadGpuTempC.toFixed(1)}°C`;
+    `${opt.estimatedFullLoadCpuTempC.toFixed(0)}°C / ${opt.estimatedFullLoadGpuTempC.toFixed(0)}°C`;
   document.getElementById("outNoise").textContent = `+${opt.estimatedFullLoadDeltaDba.toFixed(1)} dBA`;
   document.getElementById("outClock").textContent =
-    `CPU ${opt.estimatedCpuClockRetentionPct.toFixed(0)}% / GPU ${opt.estimatedGpuClockRetentionPct.toFixed(0)}%`;
-  document.getElementById("summaryBanner").textContent = opt.summaryText;
+    `${opt.estimatedCpuClockRetentionPct.toFixed(0)}% / ${opt.estimatedGpuClockRetentionPct.toFixed(0)}%`;
 
   const plans = opt.fanPlans || [];
   if (!state.selectedFanId || !plans.some(p => p.fanId === state.selectedFanId)) {
@@ -549,22 +592,24 @@ function renderOptimizationResult(opt) {
 
   const listEl = document.getElementById("fanPlanList");
   listEl.innerHTML = plans.map(p => {
-    const typeLabel = p.isLockedPump ? "水泵锁定" :
-      p.curveType === "Mix" ? "Mix 混合" :
-        p.curveType === "Flat" ? "恒定静音" : "Graph 曲线";
-    const pillCls = p.isLockedPump ? "pill-warn" : p.curveType === "Mix" ? "pill-ok" : "pill-info";
+    const iconName = p.isLockedPump ? "droplets" : p.role === "GpuFan" ? "monitor" : "fan";
+    const sub = p.isLockedPump
+      ? "锁定 100%"
+      : `${Math.round(p.targetIdlePercent)}% → ${Math.round(p.targetLoadPercent)}% · ${p.curveType}`;
+    const hasAvoid = (p.avoidBands || []).length > 0;
+
     return `
       <div class="plan-item ${p.fanId === state.selectedFanId ? "active" : ""}" data-id="${escapeHtml(p.fanId)}">
-        <div class="plan-item-head">
-          <strong>${escapeHtml(p.fanName)}</strong>
-          <span class="pill ${pillCls}">${typeLabel}</span>
+        <i data-lucide="${iconName}"></i>
+        <div class="plan-item-info">
+          <div class="plan-item-name">${escapeHtml(p.fanName)}</div>
+          <div class="plan-item-sub">${escapeHtml(sub)}</div>
         </div>
-        <div class="small muted">
-          ${p.isLockedPump ? "保留原 100% 恒定配置" : `待机 ${Math.round(p.targetIdlePercent)}% → 满载 ${Math.round(p.targetLoadPercent)}%`}
-          ${(p.avoidBands || []).length > 0 ? " · ⚠️含共振避让" : ""}
-        </div>
+        ${hasAvoid ? `<span class="avoid-dot" title="已启用共振避让"></span>` : ""}
       </div>`;
   }).join("");
+
+  renderIcons();
 
   listEl.querySelectorAll(".plan-item").forEach(el => {
     el.addEventListener("click", () => {
@@ -583,13 +628,24 @@ function getSelectedPlan() {
 function renderSelectedPlanDetail(plan) {
   if (!plan) return;
   document.getElementById("selectedFanTitle").textContent = plan.fanName;
+  const typePill = document.getElementById("selectedFanCurveType");
+  typePill.className = "status-pill " + (plan.isLockedPump ? "warn" : plan.curveType === "Mix" ? "ok" : "info");
+  typePill.textContent = plan.isLockedPump ? "水泵锁定" : plan.curveType;
+
+  const chips = [];
   const c0 = plan.curves && plan.curves[0];
-  document.getElementById("selectedFanMeta").textContent = c0
-    ? `曲线名：${plan.primaryCurveName} · 滞回 ±${c0.hysteresisUpC}°C · 升速延时 ${c0.responseTimeUpSec}s / 降速 ${c0.responseTimeDownSec}s`
-    : `曲线名：${plan.primaryCurveName}`;
-  document.getElementById("selectedFanCurveType").textContent =
-    plan.isLockedPump ? "水泵锁定" : `${plan.curveType} 曲线`;
-  document.getElementById("selectedFanRationale").textContent = "💡 拟合解读：" + plan.explanation;
+  if (c0) {
+    chips.push(`<span class="status-pill"><i data-lucide="thermometer"></i><span>${escapeHtml(c0.tempSensorName || "主热源")}</span></span>`);
+    chips.push(`<span class="status-pill"><i data-lucide="waves"></i><span>滞回 ±${c0.hysteresisUpC}°C</span></span>`);
+    chips.push(`<span class="status-pill"><i data-lucide="timer"></i><span>延时 ${c0.responseTimeUpSec}s / ${c0.responseTimeDownSec}s</span></span>`);
+  }
+  if ((plan.avoidBands || []).length > 0) {
+    const band = plan.avoidBands[0];
+    chips.push(`<span class="status-pill danger"><i data-lucide="shield-ban"></i><span>避让 ${Math.round(band.startPercent)}-${Math.round(band.endPercent)}%</span></span>`);
+  }
+  document.getElementById("selectedFanChips").innerHTML = chips.join("");
+  renderIcons();
+
   curveChart.render(plan);
 }
 
@@ -605,37 +661,36 @@ document.getElementById("btnExportFc").addEventListener("click", async () => {
     });
     showToast(res.message, "ok");
   } catch (err) {
-    showToast("导出失败: " + err.message, "error");
+    showToast("导出失败：" + err.message, "error");
   }
 });
 
 document.getElementById("btnRestoreBackup").addEventListener("click", async () => {
   try {
     const res = await rpc("restoreBackup");
-    showToast(`已成功还原备份：${res.backupPath}`, "ok");
+    showToast("已还原原配置：" + res.backupPath, "ok");
   } catch (err) {
     showToast(err.message, "error");
   }
 });
 
-document.getElementById("btnOpenCsvModal").addEventListener("click", () => {
+document.getElementById("btnOpenTable").addEventListener("click", () => {
   if (!state.currentOpt) return;
   const rows = state.currentOpt.fanPlans.map(p => {
     const c = p.curves && p.curves[0];
-    const pts = c ? c.points.map(x => `${x.tempC}°C→${x.percent}%`).join(" / ") : `恒定 ${Math.round(p.flatPercent)}%`;
-    const dyn = c ? `滞回 ${c.hysteresisUpC}°C · 延时 ${c.responseTimeUpSec}s/${c.responseTimeDownSec}s` : "-";
+    const pts = c ? c.points.map(x => `${x.tempC}°C→${x.percent}%`).join(" / ") : `${Math.round(p.flatPercent)}%`;
+    const dyn = c ? `±${c.hysteresisUpC}°C · ${c.responseTimeUpSec}s/${c.responseTimeDownSec}s` : "-";
     return `<tr>
       <td><strong>${escapeHtml(p.fanName)}</strong></td>
       <td>${escapeHtml(p.curveType)}</td>
       <td class="mono">${escapeHtml(pts)}</td>
-      <td>${escapeHtml(dyn)}</td>
-      <td>${escapeHtml(p.explanation)}</td>
+      <td class="mono">${escapeHtml(dyn)}</td>
     </tr>`;
   }).join("");
 
   document.getElementById("tableModalBody").innerHTML = `
     <table class="param-table">
-      <thead><tr><th>风扇</th><th>类型</th><th>温度 → 转速采样点</th><th>防抖参数</th><th>算法说明</th></tr></thead>
+      <thead><tr><th>通道</th><th>类型</th><th>温度 → 转速点</th><th>滞回 / 延时</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
   document.getElementById("tableModal").classList.remove("hidden");
@@ -645,14 +700,15 @@ document.getElementById("btnCloseModal").addEventListener("click", () => {
   document.getElementById("tableModal").classList.add("hidden");
 });
 
-// ==================== Wire Buttons & Init ====================
+// ==================== Wire Navigation & Boot ====================
 document.getElementById("btnAdmin").addEventListener("click", () => rpc("relaunchAsAdmin"));
-document.getElementById("btnRescan").addEventListener("click", () => runSystemCheck(document.getElementById("backendSelect").value));
-document.getElementById("backendSelect").addEventListener("change", e => runSystemCheck(e.target.value));
+document.getElementById("btnRescan").addEventListener("click", () => runSystemCheck(state.report?.activeBackend));
 document.getElementById("btnNextTo2").addEventListener("click", () => goStep(2));
 document.getElementById("btnBackTo1").addEventListener("click", () => goStep(1));
 document.getElementById("btnNextTo3").addEventListener("click", () => goStep(3));
 document.getElementById("btnBackTo2").addEventListener("click", () => goStep(2));
+document.getElementById("btnBackTo3").addEventListener("click", () => goStep(3));
+document.getElementById("btnGoResults").addEventListener("click", () => goStep(4));
 
 document.getElementById("btnLoadSaved").addEventListener("click", () => {
   if (state.profile && state.currentOpt) {
@@ -663,11 +719,13 @@ document.getElementById("btnLoadSaved").addEventListener("click", () => {
 
 function showToast(text, type = "info") {
   const host = document.getElementById("toastHost");
+  const icon = type === "ok" ? "check-circle-2" : type === "error" ? "alert-circle" : "info";
   const el = document.createElement("div");
   el.className = `toast ${type}`;
-  el.textContent = text;
+  el.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(text)}</span>`;
   host.appendChild(el);
-  setTimeout(() => el.remove(), 4600);
+  renderIcons();
+  setTimeout(() => el.remove(), 4200);
 }
 
 function escapeHtml(s) {
@@ -679,8 +737,8 @@ window.addEventListener("resize", () => {
   if (state.step === 3) liveChart.draw();
 });
 
-// Boot
 (async function init() {
+  renderIcons();
   const savedRelay = localStorage.getItem("autofan_relay_url");
   if (savedRelay) document.getElementById("cloudRelayInput").value = savedRelay;
 
@@ -690,7 +748,9 @@ window.addEventListener("resize", () => {
     if (saved && saved.hasProfile) {
       state.profile = saved.profile;
       state.currentOpt = saved.defaultResult;
+      setDot("dotStep4", "ok");
       document.getElementById("btnLoadSaved").classList.remove("hidden");
+      document.getElementById("btnGoResults").classList.remove("hidden");
     }
   } catch { }
 })();

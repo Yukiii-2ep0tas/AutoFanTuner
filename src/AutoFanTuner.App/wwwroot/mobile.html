@@ -3,38 +3,64 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>AutoFan 手机收音端 (本地局域网)</title>
+  <title>AutoFan 收音端</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #f1f5f9; margin: 0; padding: 20px; }
-    .box { max-width: 440px; margin: 0 auto; background: #111827; border: 1px solid rgba(148,163,184,0.2); border-radius: 16px; padding: 20px; }
-    h1 { font-size: 20px; margin: 0 0 6px; }
-    p { font-size: 13px; color: #94a3b8; line-height: 1.5; }
-    .btn { width: 100%; border: none; border-radius: 12px; padding: 14px; font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 12px; }
+    :root { --bg: #0b1120; --card: #131d33; --card2: #192540; --border: rgba(148,163,184,0.2); --text: #f8fafc; --dim: #cbd5e1; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; padding: 20px; min-height: 100vh; }
+    .box { max-width: 420px; margin: 0 auto; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+    .head { display: flex; align-items: center; justify-content: space-between; }
+    .title { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; }
+    .pill { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(56,189,248,0.16); color: #38bdf8; }
+    .pill.ok { background: rgba(52,211,153,0.18); color: #34d399; }
+    .btn { width: 100%; border: none; border-radius: 12px; padding: 14px; font-size: 15px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
     .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; }
-    .btn-warn { background: #f59e0b; color: #111827; }
-    .btn:disabled { opacity: 0.45; }
-    .meter { margin-top: 16px; padding: 14px; background: #0f172a; border-radius: 12px; }
-    .big { font-size: 32px; font-weight: 800; color: #38bdf8; }
-    .bar { height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 10px; }
+    .btn-warn { background: rgba(251,191,36,0.16); border: 1px solid rgba(251,191,36,0.45); color: #fbbf24; }
+    .btn:disabled { opacity: 0.4; }
+    .meter { background: var(--card2); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .big-row { display: flex; align-items: baseline; justify-content: space-between; }
+    .big { font-size: 36px; font-weight: 800; color: #38bdf8; font-variant-numeric: tabular-nums; }
+    .bar { height: 10px; background: #0a1020; border-radius: 99px; overflow: hidden; }
     .fill { height: 100%; width: 4%; background: linear-gradient(90deg, #34d399, #38bdf8, #fb7185); }
-    .status { font-size: 12.5px; color: #34d399; margin-top: 10px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px; color: var(--dim); }
+    .grid strong { color: var(--text); }
+    svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
   </style>
 </head>
 <body>
   <div class="box">
-    <h1>🎙️ AutoFan 手机收音端</h1>
-    <p>原始音频仅在本机浏览器计算分贝与共振峰，绝不录音上传。请把手机放在平时耳朵位置并保持屏幕常亮。</p>
-    <button id="btnStart" class="btn btn-primary">点击授权并开始收音</button>
-    <button id="btnAnnoyed" class="btn btn-warn" disabled>👂 听着开始觉得吵了（可选锚点）</button>
-    <div class="meter">
-      <div>A-计权响度：<span id="dbVal" class="big">-70.0</span> dBFS(A)</div>
-      <div style="font-size:12.5px;color:#94a3b8;margin-top:4px;">主峰频率：<span id="hzVal">0</span> Hz · 尖峰突出度：<span id="tonVal">0</span> dB</div>
-      <div class="bar"><div id="barFill" class="fill"></div></div>
-      <div id="status" class="status">等待授权麦克风...</div>
+    <div class="head">
+      <div class="title">
+        <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+        <span>AutoFan 收音</span>
+      </div>
+      <span id="status" class="pill">未连接</span>
     </div>
+
+    <div class="meter">
+      <div class="big-row">
+        <span style="font-size:13px;color:#cbd5e1;">A-计权</span>
+        <div><span id="dbVal" class="big">-70.0</span> <span style="font-size:12px;color:#cbd5e1;">dBFS(A)</span></div>
+      </div>
+      <div class="bar"><div id="barFill" class="fill"></div></div>
+      <div class="grid">
+        <div>主频 <strong id="hzVal">0</strong> Hz</div>
+        <div>突出度 <strong id="tonVal">0.0</strong> dB</div>
+      </div>
+    </div>
+
+    <button id="btnStart" class="btn btn-primary">
+      <svg viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+      <span>开启麦克风</span>
+    </button>
+    <button id="btnAnnoyed" class="btn btn-warn" disabled>
+      <svg viewBox="0 0 24 24"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a3.5 3.5 0 1 1-7 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></svg>
+      <span>开始觉得吵</span>
+    </button>
   </div>
   <script>
     let running = false;
+    const statusEl = document.getElementById("status");
     document.getElementById("btnStart").addEventListener("click", async () => {
       if (running) return;
       try {
@@ -42,12 +68,9 @@
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
           video: false
         });
-        const track = stream.getAudioTracks()[0];
-        const s = track.getSettings ? track.getSettings() : {};
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const src = ctx.createMediaStreamSource(stream);
 
-        // Exact IEC 61672-1 A-weighting 3-biquad chain
         const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6; hp1.Q.value = 0.5;
         const hp23 = ctx.createBiquadFilter(); hp23.type = "highpass"; hp23.frequency.value = 281.84; hp23.Q.value = 0.3333;
         const lp4 = ctx.createBiquadFilter(); lp4.type = "lowpass"; lp4.frequency.value = 12194.2; lp4.Q.value = 0.5;
@@ -60,8 +83,8 @@
         running = true;
         document.getElementById("btnStart").disabled = true;
         document.getElementById("btnAnnoyed").disabled = false;
-        document.getElementById("status").textContent =
-          `✅ 收音中 (AGC:${s.autoGainControl ?? "off"} NS:${s.noiseSuppression ?? "off"})`;
+        statusEl.textContent = "收音中";
+        statusEl.className = "pill ok";
 
         setInterval(async () => {
           analyser.getFloatTimeDomainData(timeBuf);
@@ -99,7 +122,7 @@
           } catch { }
         }, 160);
       } catch (e) {
-        document.getElementById("status").textContent = "❌ 麦克风打开失败: " + e.message;
+        statusEl.textContent = "权限失败";
       }
     });
 

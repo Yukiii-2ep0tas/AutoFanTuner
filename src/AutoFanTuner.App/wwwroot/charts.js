@@ -160,7 +160,7 @@ class FanCurveChart {
       ctx.fillRect(pad.l, yTop, pw, Math.max(3, yBot - yTop));
       ctx.fillStyle = "#fda4af";
       ctx.textAlign = "right";
-      ctx.fillText(`⚠️ 共振避让区 ${Math.round(band.startPercent)}-${Math.round(band.endPercent)}% (${Math.round(band.peakHz)}Hz)`, w - pad.r - 6, yTop + 12);
+      ctx.fillText(`共振避让 ${Math.round(band.startPercent)}-${Math.round(band.endPercent)}% (${Math.round(band.peakHz)}Hz)`, w - pad.r - 6, yTop + 12);
     });
 
     // Flat / Locked Pump curve

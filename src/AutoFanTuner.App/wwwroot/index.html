@@ -7,388 +7,534 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Header -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-logo">🌀</div>
-        <div>
-          <div class="brand-title">AutoFan Tuner <span class="badge-ver">v1.0</span></div>
-          <div class="brand-sub">声学 · 热力学 · 频率联合拟合 → 一键生成 FanControl 三档配置</div>
-        </div>
+  <div class="layout">
+    <!-- Left Vertical Timeline Rail: Top-to-Bottom = Exact Operation Sequence -->
+    <aside class="rail">
+      <div class="rail-brand">
+        <div class="brand-mark"><i data-lucide="fan"></i></div>
+        <div class="brand-name">AutoFan</div>
       </div>
 
-      <div class="topbar-actions">
-        <span id="backendPill" class="pill pill-info">检测硬件中...</span>
-        <button id="btnAdmin" class="btn btn-warn btn-sm hidden" title="读取完整主板/CPU底层传感器和写入 Program Files 配置需要管理员权限">
-          🛡️ 以管理员重启
+      <nav class="timeline" id="stepper">
+        <button class="tl-step active" data-step="1">
+          <span class="tl-node">1</span>
+          <span class="tl-icon"><i data-lucide="cpu"></i></span>
+          <span class="tl-text">硬件</span>
+          <span class="tl-dot" id="dotStep1"></span>
         </button>
-        <button id="btnLoadSaved" class="btn btn-ghost btn-sm hidden">
-          📂 打开上次档案
+        <div class="tl-connector"></div>
+
+        <button class="tl-step" data-step="2">
+          <span class="tl-node">2</span>
+          <span class="tl-icon"><i data-lucide="mic"></i></span>
+          <span class="tl-text">收音</span>
+          <span class="tl-dot" id="dotStep2"></span>
+        </button>
+        <div class="tl-connector"></div>
+
+        <button class="tl-step" data-step="3">
+          <span class="tl-node">3</span>
+          <span class="tl-icon"><i data-lucide="activity"></i></span>
+          <span class="tl-text">测算</span>
+          <span class="tl-dot" id="dotStep3"></span>
+        </button>
+        <div class="tl-connector"></div>
+
+        <button class="tl-step" data-step="4">
+          <span class="tl-node">4</span>
+          <span class="tl-icon"><i data-lucide="sliders-horizontal"></i></span>
+          <span class="tl-text">曲线</span>
+          <span class="tl-dot" id="dotStep4"></span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="live-mini">
+          <div class="live-mini-row">
+            <span><i data-lucide="cpu"></i> CPU</span>
+            <strong id="railCpuTemp">--°C</strong>
+          </div>
+          <div class="live-mini-row">
+            <span><i data-lucide="monitor"></i> GPU</span>
+            <strong id="railGpuTemp">--°C</strong>
+          </div>
+        </div>
+
+        <button id="btnLoadSaved" class="rail-action hidden">
+          <i data-lucide="folder-open"></i>
+          <span>上次档案</span>
+        </button>
+        <button id="btnAdmin" class="rail-action rail-action-warn hidden">
+          <i data-lucide="shield-alert"></i>
+          <span>管理员重启</span>
         </button>
       </div>
-    </header>
+    </aside>
 
-    <!-- 4-Step Wizard Stepper -->
-    <nav class="stepper" id="stepper">
-      <button class="step-item active" data-step="1">
-        <span class="step-num">1</span>
-        <span class="step-label">硬件体检与锁定</span>
-      </button>
-      <div class="step-line"></div>
-      <button class="step-item" data-step="2">
-        <span class="step-num">2</span>
-        <span class="step-label">收音接入与质检</span>
-      </button>
-      <div class="step-line"></div>
-      <button class="step-item" data-step="3">
-        <span class="step-num">3</span>
-        <span class="step-label">自适应全自动测算</span>
-      </button>
-      <div class="step-line"></div>
-      <button class="step-item" data-step="4">
-        <span class="step-num">4</span>
-        <span class="step-label">拟合结果与导出</span>
-      </button>
-    </nav>
-
-    <!-- Main View Panels -->
-    <main class="content">
-      <!-- ==================== STEP 1: HARDWARE CHECK ==================== -->
-      <section class="panel active" id="step-1">
-        <div class="panel-header">
-          <div>
-            <h2>第 1 步 · 硬件体检与通道识别</h2>
-            <p class="muted">无需手动标注风扇装在机箱前后上下——我们会自动识别水泵保护并继承你已有的 FanControl 通道映射。</p>
+    <!-- Main Content Stage -->
+    <main class="stage">
+      <!-- ==================== STEP 1: HARDWARE ==================== -->
+      <section class="view active" id="step-1">
+        <header class="view-bar">
+          <div class="view-title">
+            <span class="step-tag">01</span>
+            <h1>硬件与风扇</h1>
           </div>
-          <div class="mode-selector">
-            <label class="muted">驱动模式：</label>
-            <select id="backendSelect" class="select">
-              <option value="CoDriveFanControl">FanControl 协同驱动（推荐 · 兼容 ADLX 显卡/插件）</option>
-              <option value="DirectLhm">LHM + PawnIO 直驱（测前暂停 FanControl）</option>
-              <option value="Simulated">内置物理仿真体验（免烤机快速预览）</option>
-            </select>
-            <button id="btnRescan" class="btn btn-ghost btn-sm">🔄 重新体检</button>
+
+          <div class="bar-controls">
+            <div class="segmented" id="backendSegment">
+              <button class="seg-btn active" data-mode="CoDriveFanControl">
+                <i data-lucide="link-2"></i><span>FanControl 协同</span>
+              </button>
+              <button class="seg-btn" data-mode="DirectLhm">
+                <i data-lucide="hard-drive"></i><span>硬件直驱</span>
+              </button>
+              <button class="seg-btn" data-mode="Simulated">
+                <i data-lucide="sparkles"></i><span>仿真体验</span>
+              </button>
+            </div>
+            <button id="btnRescan" class="icon-btn" title="重新扫描">
+              <i data-lucide="refresh-cw"></i>
+            </button>
+          </div>
+        </header>
+
+        <!-- Environment Status Strip -->
+        <div class="chip-strip">
+          <div class="env-chip" id="chipAdmin">
+            <i data-lucide="shield"></i>
+            <span class="env-k">权限</span>
+            <strong id="stAdmin">--</strong>
+          </div>
+          <div class="env-chip" id="chipPawn">
+            <i data-lucide="circuit-board"></i>
+            <span class="env-k">PawnIO</span>
+            <strong id="stPawn">--</strong>
+          </div>
+          <div class="env-chip" id="chipFc">
+            <i data-lucide="gauge"></i>
+            <span class="env-k">FanControl</span>
+            <strong id="stFc">--</strong>
+          </div>
+          <div class="env-chip">
+            <i data-lucide="thermometer"></i>
+            <span class="env-k">传感器</span>
+            <strong id="stSensors">0</strong>
           </div>
         </div>
 
-        <div class="status-grid" id="envStatusGrid">
-          <div class="stat-card"><span class="stat-label">管理员权限</span><strong id="stAdmin">-</strong></div>
-          <div class="stat-card"><span class="stat-label">PawnIO 安全驱动</span><strong id="stPawn">-</strong></div>
-          <div class="stat-card"><span class="stat-label">FanControl</span><strong id="stFc">-</strong></div>
-          <div class="stat-card"><span class="stat-label">核心实时温度</span><strong id="stLiveTemp">-</strong></div>
+        <!-- Fan Grid -->
+        <div class="view-scroll">
+          <div id="fanList" class="fan-grid"></div>
         </div>
 
-        <div id="warningsBox" class="alert-box hidden"></div>
-
-        <div class="section-title-row">
-          <h3>发现的可控风扇通道 <span id="fanCountBadge" class="pill pill-muted">0</span></h3>
-          <span class="muted small">已自动识别疑似水泵并默认锁定（不参与 0% 停转扫频），如有误判可点击右侧开关解锁。</span>
-        </div>
-        <div id="fanList" class="fan-grid"></div>
-
-        <div class="panel-footer">
-          <div class="muted small" id="sensorSummaryText">温度传感器扫描中...</div>
-          <button class="btn btn-primary btn-lg" id="btnNextTo2">下一步：配置收音 →</button>
-        </div>
+        <footer class="action-bar">
+          <div class="action-left">
+            <span class="status-pill" id="fanCountChip">
+              <i data-lucide="fan"></i><span id="fanCountText">0 组风扇</span>
+            </span>
+          </div>
+          <button class="btn btn-primary btn-lg" id="btnNextTo2">
+            <span>下一步 · 收音</span>
+            <i data-lucide="arrow-right"></i>
+          </button>
+        </footer>
       </section>
 
-      <!-- ==================== STEP 2: AUDIO SETUP ==================== -->
-      <section class="panel" id="step-2">
-        <div class="panel-header">
-          <div>
-            <h2>第 2 步 · 极简收音接入与有效性自检</h2>
-            <p class="muted">请尽量关闭音箱或无关风扇，将麦克风放在你平时坐姿时耳朵附近的位置。原始音频永不上传，仅计算相对底噪增量 ΔdBA 与共振峰。</p>
+      <!-- ==================== STEP 2: AUDIO ==================== -->
+      <section class="view" id="step-2">
+        <header class="view-bar">
+          <div class="view-title">
+            <span class="step-tag">02</span>
+            <h1>收音配置</h1>
           </div>
-        </div>
+          <div class="status-pill" id="audioSourcePill">
+            <i data-lucide="mic-off"></i><span>未连接</span>
+          </div>
+        </header>
 
-        <div class="audio-tabs">
-          <button class="tab-btn active" data-audio="mobile-cloud">📱 手机扫码采音（云信令 + 局域网直连）</button>
-          <button class="tab-btn" data-audio="wasapi">🎙️ 电脑本机麦克风（零配置直采）</button>
-          <button class="tab-btn" data-audio="mobile-lan">🏠 手机纯离线局域网 HTTPS</button>
-          <button class="tab-btn" data-audio="none">🔇 无麦快速估算模式</button>
-        </div>
-
-        <!-- Mobile Cloud / EdgeOne / Tencent Cloud Panel -->
-        <div class="audio-pane active" id="pane-mobile-cloud">
-          <div class="two-col">
-            <div class="card">
-              <h4>1. 填入你的采音页地址（EdgeOne Pages / 腾讯云 Docker）</h4>
-              <p class="muted small">
-                手机浏览器强制要求受信任 HTTPS 才能开麦。仓库内已附带开箱即用的 <code>mobile-web/</code>（免费托管腾讯云 EdgeOne Pages）与 <code>relay-docker/</code>（一键部署腾讯云服务器）。
-                激活后填入地址即可扫码直连；如暂未部署，可先点上方 <strong>🎙️ 电脑本机麦克风</strong> 或 <strong>🏠 纯离线局域网</strong> 立即使用！
-              </p>
-              <div class="input-row">
-                <input id="cloudRelayInput" class="input" type="url" placeholder="例如 https://autofan.your-domain.com" />
-                <button id="btnConnectCloud" class="btn btn-primary">生成扫码</button>
+        <div class="audio-workspace">
+          <!-- Left Column: Step 2.1 Choose Source -->
+          <div class="audio-nav">
+            <button class="source-card active" data-audio="mobile-cloud">
+              <i data-lucide="smartphone"></i>
+              <div class="source-card-body">
+                <strong>手机扫码</strong>
+                <span class="tag-mini">云信令 + 局域网 P2P</span>
               </div>
-              <div class="meta-row" id="cloudRoomInfo"></div>
-              <div class="status-line">
-                <span>连接状态：</span>
-                <strong id="rtcStatusText" class="text-muted">未启动</strong>
+              <i data-lucide="chevron-right" class="source-arrow"></i>
+            </button>
+
+            <button class="source-card" data-audio="wasapi">
+              <i data-lucide="mic"></i>
+              <div class="source-card-body">
+                <strong>电脑麦克风</strong>
+                <span class="tag-mini">本机 WASAPI 直采</span>
+              </div>
+              <i data-lucide="chevron-right" class="source-arrow"></i>
+            </button>
+
+            <button class="source-card" data-audio="mobile-lan">
+              <i data-lucide="wifi"></i>
+              <div class="source-card-body">
+                <strong>局域网 HTTPS</strong>
+                <span class="tag-mini">离线自签名</span>
+              </div>
+              <i data-lucide="chevron-right" class="source-arrow"></i>
+            </button>
+
+            <button class="source-card" data-audio="none">
+              <i data-lucide="volume-x"></i>
+              <div class="source-card-body">
+                <strong>无麦克风</strong>
+                <span class="tag-mini">转速估算</span>
+              </div>
+              <i data-lucide="chevron-right" class="source-arrow"></i>
+            </button>
+          </div>
+
+          <!-- Right Column: Step 2.2 Connect & Live Meter -->
+          <div class="audio-detail">
+            <!-- Sub-pane: Mobile Cloud -->
+            <div class="audio-pane active" id="pane-mobile-cloud">
+              <div class="connect-box">
+                <div class="field-row">
+                  <div class="input-wrap">
+                    <i data-lucide="globe"></i>
+                    <input id="cloudRelayInput" class="input" type="url" placeholder="https://your-edgeone-or-tencent-domain" />
+                  </div>
+                  <button id="btnConnectCloud" class="btn btn-primary">
+                    <i data-lucide="qr-code"></i><span>生成扫码</span>
+                  </button>
+                </div>
+
+                <div class="qr-stage">
+                  <div id="cloudQrContainer" class="qr-frame">
+                    <i data-lucide="qr-code" class="qr-placeholder"></i>
+                  </div>
+                  <div class="qr-meta">
+                    <div class="kv-row"><span>房间号</span><strong id="cloudRoomCode" class="mono">------</strong></div>
+                    <div class="kv-row"><span>通道状态</span><strong id="rtcStatusText">待连接</strong></div>
+                    <div class="kv-row"><span>地址</span><span id="cloudQrUrl" class="mono trunc">--</span></div>
+                  </div>
+                </div>
               </div>
             </div>
-            <div class="card qr-card">
-              <div id="cloudQrContainer" class="qr-box">
-                <span class="muted small">填入 HTTPS 服务地址并点击「生成扫码」</span>
+
+            <!-- Sub-pane: Local WASAPI Mic -->
+            <div class="audio-pane" id="pane-wasapi">
+              <div class="connect-box">
+                <div class="field-row">
+                  <select id="wasapiSelect" class="select flex-1"></select>
+                  <button id="btnStartWasapi" class="btn btn-primary">
+                    <i data-lucide="mic"></i><span>开启收音</span>
+                  </button>
+                </div>
               </div>
-              <div id="cloudQrUrl" class="mono small muted"></div>
             </div>
-          </div>
-        </div>
 
-        <!-- Local WASAPI Mic Panel -->
-        <div class="audio-pane" id="pane-wasapi">
-          <div class="card">
-            <h4>选择电脑本机麦克风（耳机麦 / USB 麦 / 摄像头麦）</h4>
-            <p class="muted small">无需手机、零网络依赖，直接通过 Windows WASAPI 读取音频流并做 IEC 61672 A-计权与 FFT 共振分析。</p>
-            <div class="input-row">
-              <select id="wasapiSelect" class="select"></select>
-              <button id="btnStartWasapi" class="btn btn-primary">开启本机收音</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Pure Offline LAN HTTPS Panel -->
-        <div class="audio-pane" id="pane-mobile-lan">
-          <div class="two-col">
-            <div class="card">
-              <h4>纯局域网自签名 HTTPS（断网可用）</h4>
-              <p class="muted small">
-                本机自动开启自签名 HTTPS 服务。安卓 Chrome 可扫码后点「高级 → 继续访问」；iOS Safari 需先下载并信任右侧的局域网临时证书（设置 → 描述文件 → 关于本机 → 证书信任设置）。
-              </p>
-              <div class="btn-row">
-                <button id="btnStartLan" class="btn btn-primary">启动本地 HTTPS 服务</button>
-                <a id="lanCertLink" class="btn btn-ghost hidden" target="_blank">查看证书地址</a>
+            <!-- Sub-pane: Pure Offline LAN HTTPS -->
+            <div class="audio-pane" id="pane-mobile-lan">
+              <div class="connect-box">
+                <div class="field-row">
+                  <button id="btnStartLan" class="btn btn-primary">
+                    <i data-lucide="play"></i><span>启动本地 HTTPS</span>
+                  </button>
+                  <a id="lanCertLink" class="btn btn-ghost hidden" target="_blank">
+                    <i data-lucide="file-key-2"></i><span>下载证书</span>
+                  </a>
+                </div>
+                <div class="qr-stage">
+                  <div id="lanQrContainer" class="qr-frame">
+                    <i data-lucide="wifi" class="qr-placeholder"></i>
+                  </div>
+                  <div class="qr-meta">
+                    <div class="kv-row"><span>局域网地址</span><strong id="lanQrUrl" class="mono">--</strong></div>
+                    <div class="kv-row"><span>证书路径</span><span id="lanCertText" class="mono trunc">--</span></div>
+                  </div>
+                </div>
               </div>
-              <div id="lanInfoText" class="muted small" style="margin-top:10px;"></div>
             </div>
-            <div class="card qr-card">
-              <div id="lanQrContainer" class="qr-box">
-                <span class="muted small">点击左侧「启动本地 HTTPS 服务」生成二维码</span>
+
+            <!-- Sub-pane: No Mic -->
+            <div class="audio-pane" id="pane-none">
+              <div class="connect-box empty-state">
+                <i data-lucide="volume-x"></i>
+                <strong>已启用转速经验估算</strong>
               </div>
-              <div id="lanQrUrl" class="mono small muted"></div>
+            </div>
+
+            <!-- Unified Live Meter + 5s Check -->
+            <div class="meter-panel">
+              <div class="meter-metrics">
+                <div class="metric-mini">
+                  <span>A-计权响度</span>
+                  <strong id="meterDbfs">-70.0 <small>dBFS(A)</small></strong>
+                </div>
+                <div class="metric-mini">
+                  <span>主频峰</span>
+                  <strong id="meterPeakHz">0 <small>Hz</small></strong>
+                </div>
+                <div class="metric-mini">
+                  <span>突出度</span>
+                  <strong id="meterTonality">0.0 <small>dB</small></strong>
+                </div>
+              </div>
+
+              <div class="level-track">
+                <div id="meterBarFill" class="level-fill"></div>
+              </div>
+
+              <div class="meter-footer">
+                <button id="btnPreflight" class="btn btn-ghost">
+                  <i data-lucide="flask-conical"></i><span>5 秒收音校验</span>
+                </button>
+                <span id="preflightBadge" class="status-pill hidden"></span>
+              </div>
             </div>
           </div>
         </div>
 
-        <!-- No-Mic Mode Panel -->
-        <div class="audio-pane" id="pane-none">
-          <div class="card">
-            <h4>无麦克风物理经验估算模式</h4>
-            <p class="muted small">跳过真实收音，根据每把风扇实测的转速（RPM）按气动声学公式估算相对噪音增长，依然完整执行自适应热平衡散热辨识、掉频监测与防拉风箱测绘。</p>
-          </div>
-        </div>
-
-        <!-- Live Audio Meter & Preflight Check -->
-        <div class="card meter-card">
-          <div class="meter-head">
-            <div>
-              <strong>实时声学监听</strong>
-              <span id="audioSourcePill" class="pill pill-muted">未连接</span>
-            </div>
-            <div class="meter-nums">
-              <span>A-计权响度：<strong id="meterDbfs">-70.0</strong> dBFS(A)</span>
-              <span>主频峰：<strong id="meterPeakHz">0</strong> Hz</span>
-              <span>窄带突出度：<strong id="meterTonality">0.0</strong> dB</span>
-            </div>
-          </div>
-          <div class="meter-bar-track">
-            <div id="meterBarFill" class="meter-bar-fill" style="width: 4%"></div>
-          </div>
-          <div class="preflight-row">
-            <button id="btnPreflight" class="btn btn-ghost">🧪 执行 5 秒收音有效性自检（防手机强制降噪坑）</button>
-            <span id="preflightMsg" class="small muted"></span>
-          </div>
-        </div>
-
-        <div class="panel-footer">
-          <button class="btn btn-ghost" id="btnBackTo1">← 返回硬件体检</button>
-          <button class="btn btn-primary btn-lg" id="btnNextTo3">下一步：进入全自动测算 →</button>
-        </div>
+        <footer class="action-bar">
+          <button class="btn btn-ghost" id="btnBackTo1">
+            <i data-lucide="arrow-left"></i><span>上一步</span>
+          </button>
+          <button class="btn btn-primary btn-lg" id="btnNextTo3">
+            <span>下一步 · 测算</span>
+            <i data-lucide="arrow-right"></i>
+          </button>
+        </footer>
       </section>
 
-      <!-- ==================== STEP 3: ADAPTIVE CALIBRATION ==================== -->
-      <section class="panel" id="step-3">
-        <div class="panel-header">
-          <div>
-            <h2>第 3 步 · 自适应全自动三阶段测算</h2>
-            <p class="muted">不按死板倒计时切步，而是实时盯紧温度收敛斜率或指数热曲线，自动适配小机箱风冷与 360 水冷的不同热容量。</p>
+      <!-- ==================== STEP 3: CALIBRATION ==================== -->
+      <section class="view" id="step-3">
+        <header class="view-bar">
+          <div class="view-title">
+            <span class="step-tag">03</span>
+            <h1>自动测算</h1>
           </div>
-          <button id="btnEmergencyStop" class="btn btn-danger hidden">🛑 紧急停止 (ESC)</button>
-        </div>
 
-        <!-- Pre-start speed mode cards -->
-        <div id="calConfigArea" class="speed-grid">
-          <label class="speed-card active" data-speed="Standard">
-            <input type="radio" name="speedMode" value="Standard" checked />
-            <div class="speed-title">🎯 标准模式（自适应热平衡判稳 · 推荐）</div>
-            <p class="muted small">每阶段实时监控连续 20 秒温度漂移 &lt; 0.35°C 自动判定热平衡并推进，大小机箱、风冷/水冷都能测透测准。</p>
-          </label>
-          <label class="speed-card" data-speed="Fast">
-            <input type="radio" name="speedMode" value="Fast" />
-            <div class="speed-title">⚡ 快速模式（一阶指数热曲线外推）</div>
-            <p class="muted small">采集 30–45 秒升温弯曲段，拟合牛顿冷却模型 T(t) = T∞ − (T∞ − T₀)e⁻ᵗ/ᐪ 数学外推平衡温度，耗时减半。</p>
-          </label>
-        </div>
-
-        <div class="start-bar" id="calStartBar">
-          <button id="btnStartCal" class="btn btn-primary btn-xl">🚀 开始全自动声学 + 散热 + 掉频测算</button>
-          <span class="muted small">全程内置安全看门狗（CPU ≥ 95°C / GPU 核心 ≥ 88°C / 热点 ≥ 105°C 自动急停并拉满散热）</span>
-        </div>
-
-        <!-- Live progress panel -->
-        <div class="card progress-card">
-          <div class="progress-top">
-            <div>
-              <span id="calStageBadge" class="pill pill-info">待机就绪</span>
-              <strong id="calStatusMsg" style="margin-left:8px;">点击上方按钮开始全自动测算</strong>
+          <div class="bar-controls">
+            <div class="segmented" id="speedSegment">
+              <button class="seg-btn active" data-speed="Standard">
+                <i data-lucide="target"></i><span>标准 · 热平衡</span>
+              </button>
+              <button class="seg-btn" data-speed="Fast">
+                <i data-lucide="zap"></i><span>快速 · 指数外推</span>
+              </button>
             </div>
-            <div class="progress-right">
-              <span id="calConvBadge" class="pill pill-muted">等待开始</span>
-              <strong id="calPercentText" class="mono">0%</strong>
-            </div>
+
+            <button id="btnStartCal" class="btn btn-primary btn-lg">
+              <i data-lucide="play"></i><span>开始测算</span>
+            </button>
+            <button id="btnEmergencyStop" class="btn btn-danger btn-lg hidden">
+              <i data-lucide="octagon-x"></i><span>急停 (ESC)</span>
+            </button>
           </div>
-          <div class="progress-track">
-            <div id="calProgressFill" class="progress-fill" style="width: 0%"></div>
+        </header>
+
+        <!-- Visual 3-Stage Pipeline -->
+        <div class="pipeline-strip">
+          <div class="pipe-node" id="pipe1">
+            <span class="pipe-idx">1</span>
+            <i data-lucide="volume-2"></i>
+            <span>声学扫频</span>
+          </div>
+          <div class="pipe-arrow"><i data-lucide="chevron-right"></i></div>
+          <div class="pipe-node" id="pipe2">
+            <span class="pipe-idx">2</span>
+            <i data-lucide="flame"></i>
+            <span>散热与掉频</span>
+          </div>
+          <div class="pipe-arrow"><i data-lucide="chevron-right"></i></div>
+          <div class="pipe-node" id="pipe3">
+            <span class="pipe-idx">3</span>
+            <i data-lucide="waves"></i>
+            <span>波动与延时</span>
           </div>
 
-          <div class="kpi-strip">
-            <div class="kpi"><span class="kpi-label">CPU 温度 / 频率</span><strong id="kpiCpu">- °C / - MHz</strong></div>
-            <div class="kpi"><span class="kpi-label">GPU 温度 / 频率</span><strong id="kpiGpu">- °C / - MHz</strong></div>
-            <div class="kpi"><span class="kpi-label">相对底噪增噪</span><strong id="kpiNoise">+0.0 dBA</strong></div>
-            <div class="kpi"><span class="kpi-label">主观听感锚点</span>
-              <button id="btnMarkAnnoyed" class="btn btn-warn btn-sm" disabled>👂 现在听着开始吵了</button>
-            </div>
-          </div>
-
-          <div class="chart-wrap">
-            <canvas id="liveTelemetryCanvas" height="220"></canvas>
+          <div class="pipe-right">
+            <span id="calConvBadge" class="status-pill"><i data-lucide="clock"></i><span>就绪</span></span>
+            <strong id="calPercentText" class="pct-big mono">0%</strong>
           </div>
         </div>
 
-        <div class="panel-footer">
-          <button class="btn btn-ghost" id="btnBackTo2">← 返回收音设置</button>
-          <button class="btn btn-ghost hidden" id="btnSkipToResults">查看已有结果 →</button>
+        <div class="prog-track">
+          <div id="calProgressFill" class="prog-fill"></div>
         </div>
+
+        <!-- Live Metrics -->
+        <div class="live-kpi-row">
+          <div class="kpi-tile">
+            <div class="kpi-head"><i data-lucide="cpu"></i><span>CPU</span></div>
+            <strong id="kpiCpu">--°C / -- MHz</strong>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-head"><i data-lucide="monitor"></i><span>GPU</span></div>
+            <strong id="kpiGpu">--°C / -- MHz</strong>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-head"><i data-lucide="volume-2"></i><span>相对增噪</span></div>
+            <strong id="kpiNoise">+0.0 dBA</strong>
+          </div>
+          <div class="kpi-tile kpi-action">
+            <div class="kpi-head"><i data-lucide="ear"></i><span>听感拐点</span></div>
+            <button id="btnMarkAnnoyed" class="btn btn-warn btn-sm" disabled>
+              <i data-lucide="bell-ring"></i><span>开始觉得吵</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Live Status & Scrolling Chart -->
+        <div class="chart-card flex-1">
+          <div class="chart-card-head">
+            <strong id="calStatusMsg">就绪</strong>
+            <div class="legend-inline">
+              <span><i class="swatch sw-cpu"></i>CPU °C</span>
+              <span><i class="swatch sw-gpu"></i>GPU °C</span>
+              <span><i class="swatch sw-db"></i>ΔdBA</span>
+            </div>
+          </div>
+          <div class="chart-canvas-host">
+            <canvas id="liveTelemetryCanvas" height="230"></canvas>
+          </div>
+        </div>
+
+        <footer class="action-bar">
+          <button class="btn btn-ghost" id="btnBackTo2">
+            <i data-lucide="arrow-left"></i><span>上一步</span>
+          </button>
+          <button class="btn btn-ghost hidden" id="btnGoResults">
+            <span>查看曲线</span><i data-lucide="arrow-right"></i>
+          </button>
+        </footer>
       </section>
 
-      <!-- ==================== STEP 4: OPTIMIZATION & EXPORT ==================== -->
-      <section class="panel" id="step-4">
-        <div class="panel-header">
-          <div>
-            <h2>第 4 步 · 最优曲线拟合与一键导出 FanControl</h2>
-            <p class="muted">标定档案已存本地，拖动下方滑块会在 10 毫秒内实时重算全部曲线，无需重新烤机。</p>
+      <!-- ==================== STEP 4: CURVES & EXPORT ==================== -->
+      <section class="view" id="step-4">
+        <header class="view-bar">
+          <div class="view-title">
+            <span class="step-tag">04</span>
+            <h1>曲线拟合与导出</h1>
           </div>
-          <div class="btn-row">
-            <button id="btnRestoreBackup" class="btn btn-ghost btn-sm">↩️ 一键还原测前备份</button>
-            <button id="btnOpenCsvModal" class="btn btn-ghost btn-sm">📋 通用参数表</button>
-          </div>
-        </div>
 
-        <!-- 3 Preset Pills + Real-Time Sliders -->
-        <div class="preset-bar">
-          <button class="preset-card" data-preset="Quiet">
-            <div class="preset-name">🌙 安静模式</div>
-            <div class="muted small">严控低噪 · 允许高温轻微降频</div>
-          </button>
-          <button class="preset-card active" data-preset="Balanced">
-            <div class="preset-name">⚖️ 均衡甜点（推荐）</div>
-            <div class="muted small">帕累托拐点 · 安静与性能兼得</div>
-          </button>
-          <button class="preset-card" data-preset="Performance">
-            <div class="preset-name">🚀 性能满血</div>
-            <div class="muted small">死保零降频 · 仍压制低效风扇</div>
-          </button>
-        </div>
-
-        <div class="sliders-grid card">
-          <div class="slider-item">
-            <div class="slider-head">
-              <span>噪音容忍度</span>
-              <strong id="lblNoiseTol">48%</strong>
+          <div class="bar-controls">
+            <div class="segmented" id="presetSegment">
+              <button class="seg-btn" data-preset="Quiet">
+                <i data-lucide="moon"></i><span>安静</span>
+              </button>
+              <button class="seg-btn active" data-preset="Balanced">
+                <i data-lucide="scale"></i><span>均衡</span>
+              </button>
+              <button class="seg-btn" data-preset="Performance">
+                <i data-lucide="gauge"></i><span>性能</span>
+              </button>
             </div>
-            <input id="slNoiseTol" type="range" min="0" max="100" value="48" />
-            <div class="slider-hints"><span>极度安静</span><span>接受明显风声</span></div>
+            <button id="btnOpenTable" class="icon-btn" title="参数表">
+              <i data-lucide="table-2"></i>
+            </button>
+            <button id="btnRestoreBackup" class="icon-btn" title="还原备份">
+              <i data-lucide="rotate-ccw"></i>
+            </button>
           </div>
-          <div class="slider-item">
-            <div class="slider-head">
-              <span>温度 / 性能偏好</span>
-              <strong id="lblTempTol">60%</strong>
-            </div>
-            <input id="slTempTol" type="range" min="0" max="100" value="60" />
-            <div class="slider-hints"><span>高温换静音(略降频)</span><span>死保满血不降频</span></div>
-          </div>
-          <div class="slider-item">
-            <div class="slider-head">
-              <span>冬夏换季室温补偿</span>
-              <strong id="lblAmbOffset">0°C</strong>
-            </div>
-            <input id="slAmbOffset" type="range" min="-10" max="15" value="0" />
-            <div class="slider-hints"><span>-10°C (冬季)</span><span>+15°C (夏季)</span></div>
-          </div>
-        </div>
+        </header>
 
-        <!-- Predicted Outcomes Strip -->
-        <div class="outcome-strip">
-          <div class="outcome-card"><span class="stat-label">预计满载温控</span><strong id="outTemp">-</strong></div>
-          <div class="outcome-card"><span class="stat-label">预计满载相对增噪</span><strong id="outNoise">-</strong></div>
-          <div class="outcome-card"><span class="stat-label">预计满载频率留存</span><strong id="outClock">-</strong></div>
-        </div>
-        <div id="summaryBanner" class="summary-banner"></div>
-
-        <!-- Curve Viewer & Fan Plan Selector -->
-        <div class="result-split">
-          <div class="card fan-plan-list" id="fanPlanList"></div>
-          <div class="card curve-detail-card">
-            <div class="curve-detail-head">
-              <div>
-                <h3 id="selectedFanTitle">选择左侧风扇查看曲线</h3>
-                <div id="selectedFanMeta" class="small muted"></div>
+        <!-- Sliders + Predicted KPIs -->
+        <div class="tune-row">
+          <div class="sliders-box">
+            <div class="slider-ctrl">
+              <div class="slider-top">
+                <span><i data-lucide="volume-2"></i> 噪音容忍</span>
+                <strong id="lblNoiseTol" class="mono">48%</strong>
               </div>
-              <span id="selectedFanCurveType" class="pill pill-info">-</span>
+              <input id="slNoiseTol" type="range" min="0" max="100" value="48" />
             </div>
-            <div class="chart-wrap">
-              <canvas id="fanCurveCanvas" height="270"></canvas>
+            <div class="slider-ctrl">
+              <div class="slider-top">
+                <span><i data-lucide="flame"></i> 性能优先</span>
+                <strong id="lblTempTol" class="mono">60%</strong>
+              </div>
+              <input id="slTempTol" type="range" min="0" max="100" value="60" />
             </div>
-            <div id="selectedFanRationale" class="rationale-box"></div>
+            <div class="slider-ctrl">
+              <div class="slider-top">
+                <span><i data-lucide="thermometer"></i> 室温补偿</span>
+                <strong id="lblAmbOffset" class="mono">0°C</strong>
+              </div>
+              <input id="slAmbOffset" type="range" min="-10" max="15" value="0" />
+            </div>
+          </div>
+
+          <div class="pred-box">
+            <div class="pred-item">
+              <span>满载温度</span>
+              <strong id="outTemp">--</strong>
+            </div>
+            <div class="pred-item">
+              <span>满载增噪</span>
+              <strong id="outNoise">--</strong>
+            </div>
+            <div class="pred-item">
+              <span>频率留存</span>
+              <strong id="outClock">--</strong>
+            </div>
           </div>
         </div>
 
-        <!-- Export Footer -->
-        <div class="export-bar card">
-          <div>
-            <strong>一键输出三档 FanControl 配置 JSON</strong>
-            <div class="muted small">同时生成 <code>AutoFan_Quiet.json</code> / <code>AutoFan_Balanced.json</code> / <code>AutoFan_Performance.json</code> 及通用 CSV 参数表，并自动备份原配置。</div>
+        <!-- Master-Detail: Fan List -> Curve Graph -->
+        <div class="curve-workspace">
+          <div class="plan-list" id="fanPlanList"></div>
+
+          <div class="chart-card curve-stage">
+            <div class="chart-card-head">
+              <div class="curve-title-group">
+                <strong id="selectedFanTitle">--</strong>
+                <span id="selectedFanCurveType" class="status-pill">--</span>
+              </div>
+              <div class="curve-chips" id="selectedFanChips"></div>
+            </div>
+            <div class="chart-canvas-host">
+              <canvas id="fanCurveCanvas" height="275"></canvas>
+            </div>
           </div>
-          <div class="export-actions">
+        </div>
+
+        <footer class="action-bar">
+          <button class="btn btn-ghost" id="btnBackTo3">
+            <i data-lucide="arrow-left"></i><span>重新测算</span>
+          </button>
+
+          <div class="export-group">
             <select id="activatePresetSelect" class="select">
-              <option value="Balanced">导出后立即切换：均衡模式</option>
-              <option value="Quiet">导出后立即切换：安静模式</option>
-              <option value="Performance">导出后立即切换：性能模式</option>
-              <option value="">仅导出文件，不自动切换</option>
+              <option value="Balanced">导出后启用：均衡</option>
+              <option value="Quiet">导出后启用：安静</option>
+              <option value="Performance">导出后启用：性能</option>
+              <option value="">仅导出三档 JSON</option>
             </select>
-            <button id="btnExportFc" class="btn btn-primary btn-lg">💾 导出并应用到 FanControl</button>
+            <button id="btnExportFc" class="btn btn-primary btn-lg">
+              <i data-lucide="download"></i><span>导出到 FanControl</span>
+            </button>
           </div>
-        </div>
+        </footer>
       </section>
     </main>
 
-    <!-- Toast Container -->
+    <!-- Toast Host -->
     <div id="toastHost" class="toast-host"></div>
 
-    <!-- Modal for Universal Curve Table -->
+    <!-- Universal Parameter Table Modal -->
     <div id="tableModal" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>通用风扇参数表（可供 BIOS 或其他软件手抄）</h3>
-          <button id="btnCloseModal" class="btn btn-ghost btn-sm">✕</button>
+          <strong><i data-lucide="table-2"></i> 通用参数表</strong>
+          <button id="btnCloseModal" class="icon-btn"><i data-lucide="x"></i></button>
         </div>
         <div id="tableModalBody" class="modal-body"></div>
       </div>
     </div>
   </div>
 
+  <script src="vendor/lucide.min.js"></script>
   <script src="charts.js"></script>
   <script src="app.js"></script>
 </body>

@@ -1,10 +1,12 @@
-// AutoFan Tuner Mobile Mic Collector
-// Local Web Audio API (AGC/NS/EC forced OFF) + IEC A-Weighting + FFT Resonance Detection
-// Transport: Primary WebRTC LAN P2P DataChannel, automatic WSS Relay fallback (for AP-isolated Wi-Fi)
+// AutoFan Tuner Mobile Mic Collector (Zero Emoji, Lucide Icons, Exact IEC 61672-1 A-Weighting)
+
+if (window.lucide && typeof window.lucide.createIcons === "function") {
+  window.lucide.createIcons();
+}
 
 const params = new URLSearchParams(location.search);
 const roomId = (params.get("room") || "").trim().toUpperCase();
-document.getElementById("roomVal").textContent = roomId || "未指定";
+document.getElementById("roomVal").textContent = roomId || "--";
 
 let dataChannel = null;
 let wsFallback = null;
@@ -13,14 +15,13 @@ let started = false;
 
 const connPill = document.getElementById("connPill");
 const modeVal = document.getElementById("modeVal");
-const statusLog = document.getElementById("statusLog");
 
-function setStatus(text, pillText, pillCls) {
-  statusLog.textContent = text;
+function setConn(pillText, pillCls, modeText) {
   if (pillText) {
     connPill.textContent = pillText;
     connPill.className = "pill " + (pillCls || "");
   }
+  if (modeText) modeVal.textContent = modeText;
 }
 
 function sendMetricPacket(obj) {
@@ -38,28 +39,25 @@ function sendMetricPacket(obj) {
 
 async function connectToPc() {
   if (!roomId) {
-    setStatus("⚠️ 缺少房间号参数 (?room=XXXX)，请重新扫描电脑端二维码。", "无房间号", "warn");
+    setConn("无房间号", "warn", "请重扫");
     return;
   }
 
-  // 1. Open optional WSS fallback (available when hosted on relay-docker)
   try {
     const wsUrl = location.origin.replace(/^http/, "ws") + `/ws?room=${encodeURIComponent(roomId)}&role=phone`;
     const ws = new WebSocket(wsUrl);
     ws.onopen = () => {
       wsFallback = ws;
       if (!dataChannel || dataChannel.readyState !== "open") {
-        modeVal.textContent = "WSS 加密中继";
-        setStatus("已连接中继通道，同时尝试升级局域网 WebRTC 直连...", "已连接", "ok");
+        setConn("已连接", "ok", "WSS 中继");
       }
     };
   } catch { }
 
-  // 2. Fetch PC WebRTC Offer and answer it (since getUserMedia is granted, iOS Safari exposes local host ICE!)
   try {
     const resp = await fetch(`/api/signal?room=${encodeURIComponent(roomId)}&role=pc`);
     if (!resp.ok) {
-      if (!wsFallback) setStatus("等待电脑端发布信令... 请确认电脑端已点击「生成扫码」。", "等待电脑", "warn");
+      if (!wsFallback) setConn("等待电脑", "warn", "未就绪");
       return;
     }
     const offerData = await resp.json();
@@ -71,13 +69,10 @@ async function connectToPc() {
 
     pc.ondatachannel = ev => {
       dataChannel = ev.channel;
-      dataChannel.onopen = () => {
-        modeVal.textContent = "WebRTC 局域网直连";
-        setStatus("✅ 已与电脑建立局域网加密 P2P 直连！可放平手机开始标定。", "P2P 直连", "ok");
-      };
+      dataChannel.onopen = () => setConn("P2P 直连", "ok", "WebRTC");
       dataChannel.onclose = () => {
         if (!wsFallback || wsFallback.readyState !== WebSocket.OPEN) {
-          setStatus("WebRTC 通道已断开", "已断开", "warn");
+          setConn("已断开", "warn", "断开");
         }
       };
     };
@@ -99,37 +94,25 @@ async function connectToPc() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sdp: pc.localDescription })
     });
-  } catch (err) {
-    if (!wsFallback) {
-      setStatus("信令握手失败：" + err.message, "握手失败", "warn");
-    }
+  } catch {
+    if (!wsFallback) setConn("握手失败", "warn", "失败");
   }
 }
 
 document.getElementById("btnStart").addEventListener("click", async () => {
   if (started) return;
   try {
-    // Must be called directly inside user gesture for iOS Safari
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false
-      },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       video: false
     });
 
-    // Keep mobile screen awake during calibration if supported
     try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch { }
 
-    const track = stream.getAudioTracks()[0];
-    const settings = track.getSettings ? track.getSettings() : {};
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === "suspended") await audioCtx.resume();
 
     const source = audioCtx.createMediaStreamSource(stream);
-
-    // Exact IEC 61672-1 A-weighting 3-biquad chain (normalized at 1 kHz)
     const hp1 = audioCtx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6; hp1.Q.value = 0.5;
     const hp23 = audioCtx.createBiquadFilter(); hp23.type = "highpass"; hp23.frequency.value = 281.84; hp23.Q.value = 0.3333;
     const lp4 = audioCtx.createBiquadFilter(); lp4.type = "lowpass"; lp4.frequency.value = 12194.2; lp4.Q.value = 0.5;
@@ -142,10 +125,7 @@ document.getElementById("btnStart").addEventListener("click", async () => {
     started = true;
     document.getElementById("btnStart").disabled = true;
     document.getElementById("btnAnnoyed").disabled = false;
-    setStatus(
-      `麦克风就绪 (AGC:${settings.autoGainControl ?? "off"} / NS:${settings.noiseSuppression ?? "off"})，正在连接电脑...`,
-      "连接中", ""
-    );
+    setConn("连接中", "", "握手中");
 
     await connectToPc();
 
@@ -161,7 +141,6 @@ document.getElementById("btnStart").addEventListener("click", async () => {
       const rms = Math.sqrt(sumSq / timeBuf.length);
       const dbfsA = 20 * Math.log10(Math.max(rms, 1e-6)) + 2.0;
 
-      // Narrowband resonance / whine prominence over 80..6000 Hz
       const binHz = audioCtx.sampleRate / analyser.fftSize;
       const minBin = Math.max(2, Math.floor(80 / binHz));
       const maxBin = Math.min(freqBuf.length - 4, Math.floor(6000 / binHz));
@@ -189,12 +168,11 @@ document.getElementById("btnStart").addEventListener("click", async () => {
         tonalityDb: Number(bestProm.toFixed(2))
       });
     }, 150);
-  } catch (err) {
-    setStatus("❌ 无法打开麦克风（请确认使用 HTTPS 且已允许麦克风权限）：" + err.message, "权限失败", "warn");
+  } catch {
+    setConn("权限失败", "warn", "失败");
   }
 });
 
 document.getElementById("btnAnnoyed").addEventListener("click", () => {
   sendMetricPacket({ annoyed: true });
-  setStatus("👂 已向电脑端发送「开始觉得吵了」听感锚点！", null, null);
 });

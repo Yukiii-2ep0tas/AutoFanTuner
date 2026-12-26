@@ -216,7 +216,7 @@ public sealed class CalibrationOrchestrator
 
                     double stagePct = 5.0 + 30.0 * ((fIdx + (sIdx + 1.0) / sweepSteps.Length) / Math.Max(1, unlockedFans.Count));
                     Emit("阶段 1/3 · 听声辩扇",
-                        $"正在扫描 [{fan.Name}]：{pct:F0}% → {avgRpm:F0} RPM，增噪 +{deltaDba:F1} dBA{(isResonant ? $" ⚠️ 疑似共振 ({peakHz:F0}Hz)" : "")}",
+                        $"[{fan.Name}] {pct:F0}% · {avgRpm:F0} RPM · +{deltaDba:F1} dBA{(isResonant ? $" · 共振 {peakHz:F0}Hz" : "")}",
                         stagePct, snap);
                 }
 
