@@ -1,0 +1,10 @@
+services:
+  autofan-relay:
+    build:
+      context: ..
+      dockerfile: relay-docker/Dockerfile
+    container_name: autofan-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"
+    mem_limit: 64m

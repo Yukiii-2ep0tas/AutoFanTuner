@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>AutoFan Tuner · 手机收音端</title>
+  <style>
+    :root { --bg: #0b1120; --card: #111827; --border: rgba(148,163,184,0.2); --text: #f1f5f9; --muted: #94a3b8; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 18px; background: radial-gradient(circle at top, #172554, var(--bg) 55%);
+      color: var(--text); font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+      min-height: 100vh;
+    }
+    .card {
+      max-width: 440px; margin: 0 auto; background: var(--card); border: 1px solid var(--border);
+      border-radius: 18px; padding: 20px; box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+    }
+    .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    h1 { margin: 0; font-size: 20px; }
+    .pill { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(56,189,248,0.16); color: #38bdf8; }
+    .pill.ok { background: rgba(52,211,153,0.18); color: #34d399; }
+    .pill.warn { background: rgba(251,191,36,0.18); color: #fbbf24; }
+    p { font-size: 13px; color: var(--muted); line-height: 1.55; margin: 6px 0 14px; }
+    .btn {
+      width: 100%; border: none; border-radius: 12px; padding: 14px; font-size: 16px; font-weight: 700;
+      cursor: pointer; margin-top: 10px; transition: transform 0.1s;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; }
+    .btn-warn { background: linear-gradient(135deg, #f59e0b, #d97706); color: #111827; }
+    .meter-box { margin-top: 16px; background: #0a0f1d; border: 1px solid var(--border); border-radius: 14px; padding: 15px; }
+    .db-row { display: flex; align-items: baseline; justify-content: space-between; }
+    .db-big { font-size: 38px; font-weight: 800; color: #38bdf8; font-variant-numeric: tabular-nums; }
+    .sub-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+    .sub-grid strong { color: var(--text); }
+    .track { height: 10px; border-radius: 99px; background: #1e293b; overflow: hidden; margin-top: 12px; }
+    .fill { height: 100%; width: 4%; background: linear-gradient(90deg, #34d399, #38bdf8, #fbbf24, #fb7185); transition: width 0.08s linear; }
+    .log { margin-top: 12px; font-size: 12px; color: var(--muted); min-height: 20px; }
+    .privacy { margin-top: 14px; font-size: 11.5px; color: #64748b; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <h1>🎙️ AutoFan 收音端</h1>
+      <span id="connPill" class="pill">未连接</span>
+    </div>
+    <p>请把手机平放在平时坐姿的耳朵位置，尽量保持环境安静。下方按钮点击后将自动建立与电脑端的加密直连。</p>
+
+    <button id="btnStart" class="btn btn-primary">授权麦克风并连接电脑</button>
+    <button id="btnAnnoyed" class="btn btn-warn" disabled>👂 听着开始觉得吵了（可选锚点）</button>
+
+    <div class="meter-box">
+      <div class="db-row">
+        <span style="font-size:13px;color:#94a3b8;">A-计权相对响度</span>
+        <div><span id="dbVal" class="db-big">-70.0</span> <span style="font-size:12px;color:#94a3b8;">dBFS(A)</span></div>
+      </div>
+      <div class="track"><div id="barFill" class="fill"></div></div>
+      <div class="sub-grid">
+        <div>主频峰：<strong id="hzVal">0</strong> Hz</div>
+        <div>共振突出度：<strong id="tonVal">0.0</strong> dB</div>
+        <div>房间号：<strong id="roomVal">-</strong></div>
+        <div>传输方式：<strong id="modeVal">待连接</strong></div>
+      </div>
+      <div id="statusLog" class="log">等待点击「授权麦克风并连接电脑」...</div>
+    </div>
+
+    <div class="privacy">🔒 隐私保障：全部声学计算均在手机浏览器本地完成，绝不录制或上传任何原始音频。</div>
+  </div>
+  <script src="mic.js"></script>
+</body>
+</html>
