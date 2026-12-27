@@ -247,6 +247,15 @@ public sealed class FurMarkGpuStressGenerator : IStressGenerator
     {
         lock (_lock)
         {
+            TargetIntensity = Math.Clamp(intensity, 0.1f, 1.0f);
+
+            // Keep FurMark 2 running seamlessly across single-GPU -> dual-load transition without restarting!
+            if (_proc != null && !_proc.HasExited)
+            {
+                _log.Info("Stress", $"复用运行中的 FurMark 2 进程 (PID={_proc.Id})");
+                return;
+            }
+
             StopLocked();
             TargetIntensity = Math.Clamp(intensity, 0.1f, 1.0f);
 

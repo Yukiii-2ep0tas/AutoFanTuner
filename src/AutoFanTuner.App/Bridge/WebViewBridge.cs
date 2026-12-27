@@ -82,7 +82,7 @@ public sealed class WebViewBridge : IDisposable
                 action = root.GetProperty("action").GetString() ?? "";
                 var payload = root.TryGetProperty("payload", out var pEl) ? pEl : default;
 
-                if (action != "pushMobileAudio")
+                if (action != "pushMobileAudio" && action != "solveCurves")
                 {
                     _log.Info("RPC", $"收到操作: {action}");
                 }
@@ -166,6 +166,7 @@ public sealed class WebViewBridge : IDisposable
         _backend = lhmBackend;
         await _backend.InitializeAsync();
         _backend.SampleTelemetry();
+        RestoreSavedFanPlacements(_backend.GetFans());
 
         return new SystemCheckReport
         {
@@ -191,6 +192,33 @@ public sealed class WebViewBridge : IDisposable
             GpuStressEngine = tools.GpuEngineLabel,
             WingetAvailable = tools.WingetAvailable
         };
+    }
+
+    private void RestoreSavedFanPlacements(IReadOnlyList<FanControlChannel> fans)
+    {
+        var savedMap = _currentProfile?.FanAcoustics?
+            .Where(a => a.Placement != FanPlacement.Unassigned)
+            .ToDictionary(a => a.FanId, a => a.Placement, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var fan in fans)
+        {
+            if (fan.Role == FanRole.GpuFan) { fan.Placement = FanPlacement.Gpu; continue; }
+            if (fan.Role == FanRole.Pump) { fan.Placement = FanPlacement.Pump; continue; }
+
+            if (savedMap != null && savedMap.TryGetValue(fan.Id, out var savedPl))
+            {
+                fan.Placement = savedPl;
+                continue;
+            }
+
+            if (fan.Placement == FanPlacement.Unassigned && !string.IsNullOrEmpty(fan.Name))
+            {
+                if (fan.Name.Contains("[顶部]") || fan.Name.Contains("顶部")) fan.Placement = FanPlacement.Top;
+                else if (fan.Name.Contains("[背部]") || fan.Name.Contains("背部")) fan.Placement = FanPlacement.Rear;
+                else if (fan.Name.Contains("[前部]") || fan.Name.Contains("前部")) fan.Placement = FanPlacement.Front;
+                else if (fan.Name.Contains("[底部]") || fan.Name.Contains("底部")) fan.Placement = FanPlacement.Bottom;
+            }
+        }
     }
 
     private async Task<object> HandleInstallFurMarkAsync()

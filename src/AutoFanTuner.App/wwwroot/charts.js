@@ -1,4 +1,4 @@
-// High-DPI Canvas Charts: Multi-Series Telemetry (Temp, RPM, Power, Noise) & Clean Fan Curve (Zero Resonance Bands)
+// High-DPI Material 3 Light Canvas Charts (Strict White + Black/Grey + Blue Palette ONLY)
 
 class LiveTelemetryChart {
   constructor(canvas) {
@@ -35,14 +35,14 @@ class LiveTelemetryChart {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pad = { l: 42, r: 44, t: 14, b: 22 };
+    const pad = { l: 44, r: 46, t: 14, b: 22 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Grid: Left axis = Temperature (20..100°C), Right axis = ΔdBA (0..24 dBA)
-    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    // M3 Light Grid: Left = Temp (20..100°C), Right = ΔdBA (0..24 dBA)
+    ctx.strokeStyle = "#e8eaed";
     ctx.lineWidth = 1;
     ctx.font = "11px Segoe UI, sans-serif";
     for (let i = 0; i <= 4; i++) {
@@ -54,11 +54,11 @@ class LiveTelemetryChart {
 
       const tempVal = 100 - i * 20;
       const dbVal = 24 - i * 6;
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = "#5f6368";
       ctx.textAlign = "right";
       ctx.fillText(`${tempVal}°C`, pad.l - 6, y + 4);
       ctx.textAlign = "left";
-      ctx.fillStyle = "#34d399";
+      ctx.fillStyle = "#1a73e8";
       ctx.fillText(`+${dbVal}dB`, w - pad.r + 6, y + 4);
     }
 
@@ -81,12 +81,12 @@ class LiveTelemetryChart {
       ctx.restore();
     };
 
-    // Normalized scales: Temp [20..100°C], RPM [0..3400], Total Power [0..520W], Noise [0..24 dBA]
-    plotLine(p => p.powerW, 0, 520, "#fb7185", false, 1.6);
-    plotLine(p => p.rpm, 0, 3400, "#a78bfa", true, 1.6);
-    plotLine(p => p.cpuC, 20, 100, "#38bdf8", false, 2.2);
-    plotLine(p => p.gpuC, 20, 100, "#fbbf24", false, 2.2);
-    plotLine(p => p.deltaDba, 0, 24, "#34d399", true, 2.0);
+    // Strict White/Black/Grey/Blue Series: Power (#8ab4f8), RPM (#5f6368 dashed), CPU (#1a73e8), GPU (#1f1f1f), ΔdBA (#0b57d0 dashed)
+    plotLine(p => p.powerW, 0, 560, "#8ab4f8", false, 1.8);
+    plotLine(p => p.rpm, 0, 3400, "#5f6368", true, 1.6);
+    plotLine(p => p.gpuC, 20, 100, "#1f1f1f", false, 2.2);
+    plotLine(p => p.cpuC, 20, 100, "#1a73e8", false, 2.4);
+    plotLine(p => p.deltaDba, 0, 24, "#0b57d0", true, 2.0);
   }
 }
 
@@ -118,7 +118,7 @@ class FanCurveChart {
 
     ctx.clearRect(0, 0, w, h);
 
-    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    ctx.strokeStyle = "#e8eaed";
     ctx.lineWidth = 1;
     ctx.font = "11px Segoe UI, sans-serif";
     for (let pct = 0; pct <= 100; pct += 20) {
@@ -127,7 +127,7 @@ class FanCurveChart {
       ctx.moveTo(pad.l, y);
       ctx.lineTo(w - pad.r, y);
       ctx.stroke();
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = "#5f6368";
       ctx.textAlign = "right";
       ctx.fillText(`${pct}%`, pad.l - 7, y + 4);
     }
@@ -137,7 +137,7 @@ class FanCurveChart {
       ctx.moveTo(x, pad.t);
       ctx.lineTo(x, h - pad.b);
       ctx.stroke();
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = "#5f6368";
       ctx.textAlign = "center";
       ctx.fillText(`${temp}°C`, x, h - pad.b + 16);
     }
@@ -146,19 +146,20 @@ class FanCurveChart {
 
     if (plan.curveType === "Flat" || !plan.curves || plan.curves.length === 0) {
       const y = yOf(plan.flatPercent ?? 100);
-      ctx.strokeStyle = plan.isLockedPump ? "#fbbf24" : "#38bdf8";
+      ctx.strokeStyle = plan.isLockedPump ? "#1f1f1f" : "#1a73e8";
       ctx.lineWidth = 2.6;
       ctx.beginPath();
       ctx.moveTo(pad.l, y);
       ctx.lineTo(w - pad.r, y);
       ctx.stroke();
-      ctx.fillStyle = "#f8fafc";
+      ctx.fillStyle = "#1f1f1f";
       ctx.textAlign = "left";
       ctx.fillText(`恒定转速 ${Math.round(plan.flatPercent ?? 100)}%`, pad.l + 10, Math.max(pad.t + 14, y - 8));
       return;
     }
 
-    const palette = ["#38bdf8", "#fbbf24", "#34d399"];
+    // Strict Blue + Black + Grey palette for Mix/Graph curves
+    const palette = ["#1a73e8", "#1f1f1f", "#5f6368"];
     plan.curves.forEach((curve, idx) => {
       const color = palette[idx % palette.length];
       const pts = [...(curve.points || [])].sort((a, b) => a.tempC - b.tempC);
@@ -166,8 +167,8 @@ class FanCurveChart {
 
       if (idx === 0) {
         const grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
-        grad.addColorStop(0, "rgba(56, 189, 248, 0.24)");
-        grad.addColorStop(1, "rgba(56, 189, 248, 0.01)");
+        grad.addColorStop(0, "rgba(26, 115, 232, 0.16)");
+        grad.addColorStop(1, "rgba(26, 115, 232, 0.01)");
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.moveTo(xOf(minT), yOf(pts[0].percent));
@@ -179,17 +180,20 @@ class FanCurveChart {
         ctx.fill();
       }
 
+      ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = idx === 0 ? 2.6 : 2.1;
+      if (idx > 0) ctx.setLineDash([6, 4]);
       ctx.beginPath();
       ctx.moveTo(xOf(minT), yOf(pts[0].percent));
       pts.forEach(p => ctx.lineTo(xOf(p.tempC), yOf(p.percent)));
       ctx.lineTo(xOf(maxT), yOf(pts[pts.length - 1].percent));
       ctx.stroke();
+      ctx.restore();
 
       pts.forEach(p => {
         const cx = xOf(p.tempC), cy = yOf(p.percent);
-        ctx.fillStyle = "#0b1120";
+        ctx.fillStyle = "#ffffff";
         ctx.strokeStyle = color;
         ctx.lineWidth = 2.2;
         ctx.beginPath();
@@ -197,16 +201,16 @@ class FanCurveChart {
         ctx.fill();
         ctx.stroke();
 
-        ctx.fillStyle = "#e2e8f0";
+        ctx.fillStyle = "#1f1f1f";
         ctx.textAlign = "center";
         ctx.fillText(`${Math.round(p.percent)}%`, cx, Math.max(pad.t + 12, cy - 9));
       });
 
       ctx.fillStyle = color;
-      ctx.fillRect(pad.l + idx * 170, 7, 10, 4);
-      ctx.fillStyle = "#cbd5e1";
+      ctx.fillRect(pad.l + idx * 170, 7, 12, 3.5);
+      ctx.fillStyle = "#5f6368";
       ctx.textAlign = "left";
-      ctx.fillText(`${curve.tempSensorName || curve.curveName}`, pad.l + idx * 170 + 14, 12);
+      ctx.fillText(`${curve.tempSensorName || curve.curveName}`, pad.l + idx * 170 + 16, 12);
     });
   }
 }

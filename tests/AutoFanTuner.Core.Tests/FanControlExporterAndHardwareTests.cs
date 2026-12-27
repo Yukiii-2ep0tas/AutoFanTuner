@@ -499,4 +499,76 @@ public class FanControlExporterAndHardwareTests
         Assert.Equal("air", profile.CoolingType);
         Assert.Equal(FanPlacement.Gpu, profile.FanAcoustics.Single(f => f.Role == FanRole.GpuFan).Placement);
     }
+
+    [Fact]
+    public async Task ApplyUserPlacements_PreservesManualLockOnNonPumpFans()
+    {
+        using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        var gpuFan = sim.GetFans().Single(f => f.Role == FanRole.GpuFan);
+        gpuFan.IsLocked = true;
+        gpuFan.LockReason = "用户手动锁定保护";
+
+        CalibrationOrchestrator.ApplyUserPlacements(sim, null, new Dictionary<string, FanPlacement>
+        {
+            [gpuFan.Id] = FanPlacement.Gpu
+        });
+
+        Assert.True(gpuFan.IsLocked, "Manual lock on GPU fan must not be overwritten by placement sync");
+    }
+
+    [Fact]
+    public void Solver_CpuInflectionKnee_CreatesClearPresetGradientAcrossQuietBalancedPerformance()
+    {
+        var profile = new CalibrationProfile
+        {
+            PrimaryCpuTempFanControlId = "/amdcpu/0/temperature/10",
+            PrimaryCpuTempSensorName = "CCDs Average (Tdie)",
+            BaseCpuIdleC = 44,
+            BaseCpuLoadBaselineC = 94,
+            BaseCpuBenchScore = 100000,
+            FanAcoustics = new List<FanAcousticProfile>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/0/control/0",
+                    FanControlId = "/lpc/it8689e/control/0",
+                    FanName = "[顶部] 冷排风扇",
+                    Role = FanRole.CaseOrRadiator,
+                    Placement = FanPlacement.Top,
+                    MinEffectivePercent = 20,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 20, Rpm = 660, RelativeDba = 0.2 },
+                        new() { CommandPercent = 40, Rpm = 1220, RelativeDba = 2.0 },
+                        new() { CommandPercent = 60, Rpm = 1650, RelativeDba = 5.5 },
+                        new() { CommandPercent = 80, Rpm = 2040, RelativeDba = 11.0 },
+                        new() { CommandPercent = 100, Rpm = 2330, RelativeDba = 15.4 }
+                    }
+                }
+            },
+            FanSensitivities = new List<FanThermalSensitivity>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/0/control/0",
+                    FanName = "[顶部] 冷排风扇",
+                    CpuCoolingDegPer10Pct = 0.75,
+                    BenchGainPctPer10Pct = 0.25,
+                    OptimalKneePercent = 70.0,
+                    DominantSource = DominantHeatSource.Cpu,
+                    CpuWeight = 1.0
+                }
+            }
+        };
+
+        var solver = new AcousticThermalSolver();
+        var quiet = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Quiet)).FanPlans.Single();
+        var balanced = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Balanced)).FanPlans.Single();
+        var perf = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Performance)).FanPlans.Single();
+
+        Assert.True(quiet.TargetLoadPercent < balanced.TargetLoadPercent, $"Expected Quiet ({quiet.TargetLoadPercent}) < Balanced ({balanced.TargetLoadPercent})");
+        Assert.True(balanced.TargetLoadPercent < perf.TargetLoadPercent, $"Expected Balanced ({balanced.TargetLoadPercent}) < Performance ({perf.TargetLoadPercent})");
+        Assert.True(balanced.TargetLoadPercent <= 72, $"Expected Balanced anchored near knee ~70%, got {balanced.TargetLoadPercent}");
+    }
 }

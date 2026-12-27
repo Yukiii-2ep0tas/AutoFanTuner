@@ -105,6 +105,7 @@ public sealed class TelemetrySnapshot
     public float CpuClockMhz { get; set; }
     public float CpuPowerW { get; set; }
     public double CpuBenchScore { get; set; }
+    public double CpuBenchNormalized { get; set; }
     public bool CpuThermalThrottle { get; set; }
 
     public float GpuTempC { get; set; }

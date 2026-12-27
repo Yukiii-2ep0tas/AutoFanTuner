@@ -52,6 +52,7 @@ public sealed class CalibrationOrchestrator
     private int _currentStageIndex = 1;
     private double _ambientDbfsA = -55.0;
     private bool _hasAmbientBaseline;
+    private double _cpuBenchRefScore;
     private readonly Dictionary<string, double> _userAnnoyanceMarks = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<CalibrationProgressEvent>? ProgressUpdated;
@@ -172,6 +173,7 @@ public sealed class CalibrationOrchestrator
 
             if (hwFan != null)
             {
+                bool wasPump = hwFan.Placement == FanPlacement.Pump || hwFan.Role == FanRole.Pump;
                 hwFan.Placement = placement;
                 if (placement == FanPlacement.Pump)
                 {
@@ -182,14 +184,21 @@ public sealed class CalibrationOrchestrator
                 else if (placement == FanPlacement.Gpu)
                 {
                     hwFan.Role = FanRole.GpuFan;
-                    hwFan.IsLocked = false;
-                    hwFan.LockReason = null;
+                    if (wasPump)
+                    {
+                        hwFan.IsLocked = false;
+                        hwFan.LockReason = null;
+                    }
                 }
                 else if (placement != FanPlacement.Unassigned)
                 {
                     hwFan.Role = FanRole.CaseOrRadiator;
-                    hwFan.IsLocked = false;
-                    hwFan.LockReason = null;
+                    // Only unlock when dragged OUT of Pump; never overwrite user's manual lock!
+                    if (wasPump)
+                    {
+                        hwFan.IsLocked = false;
+                        hwFan.LockReason = null;
+                    }
                 }
 
                 hwFan.Name = FormatPlacementFriendlyName(hwFan.Name, placement);
@@ -197,6 +206,7 @@ public sealed class CalibrationOrchestrator
 
             if (acFan != null)
             {
+                bool wasPump = acFan.Placement == FanPlacement.Pump || acFan.Role == FanRole.Pump;
                 acFan.Placement = placement;
                 if (placement == FanPlacement.Pump)
                 {
@@ -206,12 +216,12 @@ public sealed class CalibrationOrchestrator
                 else if (placement == FanPlacement.Gpu)
                 {
                     acFan.Role = FanRole.GpuFan;
-                    acFan.IsLocked = false;
+                    if (wasPump) acFan.IsLocked = false;
                 }
                 else if (placement != FanPlacement.Unassigned)
                 {
                     acFan.Role = FanRole.CaseOrRadiator;
-                    acFan.IsLocked = false;
+                    if (wasPump) acFan.IsLocked = false;
                 }
 
                 acFan.FanName = hwFan?.Name ?? FormatPlacementFriendlyName(acFan.FanName, placement);
@@ -292,7 +302,9 @@ public sealed class CalibrationOrchestrator
 
             var floorCommands = controllableFans.ToDictionary(f => f.Id, f => f.Role == FanRole.GpuFan ? 0f : 20f);
             var idleSnap = floorCommands.Count > 0
-                ? await SetAndWaitFansSettledAsync(floorCommands, controllableFans, "阶段 3-1 声学扫频", "全部风扇降至底速基准", 8, ct, stage1IdleCpuGuardC: isWaterCooling ? 76f : null)
+                ? await SetAndWaitFansSettledAsync(floorCommands, controllableFans, "阶段 3-1 声学扫频", "全部风扇降至底速基准", 8, ct,
+                    stage1IdleCpuGuardC: isWaterCooling ? 76f : null,
+                    forceInitialDropWait: true)
                 : ReadAugmentedSnapshot(double.NaN);
 
             // Out-of-box anti-stall protection (Water Cooling mode): prevent an unlabeled AIO pump from stalling at 20%!
@@ -528,6 +540,39 @@ public sealed class CalibrationOrchestrator
                 profile.FanAcoustics.Add(ac);
             }
 
+            // P0 Ambient Self-Calibration: if any low-speed point during Stage 1 was significantly quieter than initial ambient,
+            // re-anchor AmbientDbfsA to the true quiet floor and recalculate all RelativeDba & MaxDeltaDba!
+            if (profile.UsedMicrophone && _hw.Mode != ControlBackendMode.Simulated)
+            {
+                var quietRawSamples = profile.FanAcoustics
+                    .Where(a => !a.IsLocked)
+                    .SelectMany(a => a.Points)
+                    .Where(p => p.CommandPercent <= 35 && p.RawDbfsA > -99.0 && p.RawDbfsA < -10.0)
+                    .Select(p => p.RawDbfsA)
+                    .OrderBy(v => v)
+                    .ToList();
+
+                if (quietRawSamples.Count >= 4)
+                {
+                    double trueQuietFloor = quietRawSamples[Math.Min(quietRawSamples.Count - 1, Math.Max(0, (int)(quietRawSamples.Count * 0.20)))];
+                    if (trueQuietFloor < profile.AmbientDbfsA - 1.5)
+                    {
+                        double oldAmb = profile.AmbientDbfsA;
+                        profile.AmbientDbfsA = Math.Round(trueQuietFloor, 2);
+                        _ambientDbfsA = profile.AmbientDbfsA;
+                        _log.Warn("Calibration", $"底噪自校正触发: 原初始底噪 {oldAmb:F1} dBFS(A) 偏高，已自动重锚至真实静音底噪 {profile.AmbientDbfsA:F1} dBFS(A)");
+
+                        foreach (var ac in profile.FanAcoustics.Where(a => !a.IsLocked && a.Points.Count > 0))
+                        {
+                            foreach (var pt in ac.Points)
+                                pt.RelativeDba = Math.Round(Math.Max(0, pt.RawDbfsA - profile.AmbientDbfsA), 2);
+                            ac.MaxDeltaDba = Math.Round(ac.Points.Max(p => p.RelativeDba), 2);
+                            _log.Info("Stage1", $"  底噪校正后 [{ac.FanName}]: MaxΔdBA=+{ac.MaxDeltaDba:F1} dBA");
+                        }
+                    }
+                }
+            }
+
             _currentlySweepingFanId = null;
             _currentlySweepingFanName = null;
             profile.CompletedStage = 1;
@@ -554,6 +599,7 @@ public sealed class CalibrationOrchestrator
         _currentStageIndex = 2;
         _ambientDbfsA = profile.AmbientDbfsA;
         _hasAmbientBaseline = true;
+        _cpuBenchRefScore = 0;
         profile.ThermalSteps.Clear();
         profile.FanSensitivities.Clear();
         profile.CpuThrottleCurve.Clear();
@@ -601,7 +647,10 @@ public sealed class CalibrationOrchestrator
 
             var cpuBase = await WaitAdaptiveThermalStepAsync(
                 "CPU 满载热浸基准", "CPU", midCmds, controllableFans, trackGpu: false,
-                useFastExtrap, cpuSoakMin, cpuSoakMax, steadyWindow, profile.AmbientDbfsA, 12, 24, ct);
+                useFastExtrap, cpuSoakMin, cpuSoakMax, steadyWindow, profile.AmbientDbfsA, 8, 17, ct);
+            profile.BaseCpuBenchScore = cpuBase.AvgCpuBenchScore;
+            _cpuBenchRefScore = cpuBase.AvgCpuBenchScore;
+            cpuBase.CpuBenchNormalized = cpuBase.AvgCpuBenchScore > 10 ? 1.0 : 0.0;
             profile.ThermalSteps.Add(cpuBase);
             profile.BaseCpuLoadBaselineC = cpuBase.EquilibriumCpuTempC;
             profile.PeakCpuClockMhz = Math.Max(profile.PeakCpuClockMhz, cpuBase.AvgCpuClockMhz);
@@ -623,21 +672,21 @@ public sealed class CalibrationOrchestrator
             var lowCmds = WithPumpPins(controllableFans.ToDictionary(f => f.Id, f => Math.Max(25f, (float)(profile.FanAcoustics.FirstOrDefault(a => a.FanId == f.Id)?.MinEffectivePercent ?? 25))));
             var cpuLow = await WaitAdaptiveThermalStepAsync(
                 "CPU 低速性能拐点摸底", "CPU", lowCmds, controllableFans, trackGpu: false,
-                useFastExtrap, minDwell * 0.9, maxDwell * 0.8, steadyWindow, profile.AmbientDbfsA, 24, 33, ct, isLowSpeedProbe: true);
+                useFastExtrap, minDwell * 0.9, maxDwell * 0.8, steadyWindow, profile.AmbientDbfsA, 17, 23, ct, isLowSpeedProbe: true);
             profile.ThermalSteps.Add(cpuLow);
 
-            bool lowSpeedScoreDeclining = cpuLow.CpuBenchSlopePctPerSec <= -0.15 ||
+            bool lowSpeedScoreDeclining = cpuLow.CpuBenchSlopePctPerSec <= -0.012 ||
                                           (cpuBase.AvgCpuBenchScore > 100 &&
-                                           (cpuBase.AvgCpuBenchScore - cpuLow.AvgCpuBenchScore) / cpuBase.AvgCpuBenchScore >= 0.015);
+                                           (cpuBase.AvgCpuBenchScore - cpuLow.AvgCpuBenchScore) / cpuBase.AvgCpuBenchScore >= 0.006);
             if (lowSpeedScoreDeclining)
             {
-                _log.Info("Stage2", $"CPU 低速算力衰减检出: 基准={cpuBase.AvgCpuBenchScore:F0} -> 低速={cpuLow.AvgCpuBenchScore:F0} pts (斜率 {cpuLow.CpuBenchSlopePctPerSec:F3}%/s)");
+                _log.Info("Stage2", $"CPU 低速算力衰减检出: 基准=1.000x -> 低速={cpuLow.CpuBenchNormalized:F4}x (斜率 {cpuLow.CpuBenchSlopePctPerSec:F3}%/s)");
             }
 
             // Re-anchor at 45% right after low-speed soak so per-fan 85% perturbations compare against adjacent soaked state!
             var cpuRef = await WaitAdaptiveThermalStepAsync(
                 "CPU 回归 45% 紧邻基准", "CPU", midCmds, controllableFans, trackGpu: false,
-                true, reAnchorMin, reAnchorMin * 1.6, Math.Min(steadyWindow, 12.0), profile.AmbientDbfsA, 33, 36, ct);
+                true, reAnchorMin, reAnchorMin * 1.6, Math.Min(steadyWindow, 12.0), profile.AmbientDbfsA, 23, 25, ct);
 
             var cpuPerFanDelta = new Dictionary<string, (double CpuEquivDegPer10, double BenchGainPctPer10, double BoardCoolPer10, string? BestBoardId, double Tau)>();
             for (int i = 0; i < controllableFans.Count; i++)
@@ -647,8 +696,8 @@ public sealed class CalibrationOrchestrator
                 _currentlySweepingFanId = fan.Id;
                 _currentlySweepingFanName = fan.Name;
                 var perturb = new Dictionary<string, float>(midCmds) { [fan.Id] = 85f };
-                double pStart = 36 + 17.0 * i / Math.Max(1, controllableFans.Count);
-                double pEnd = 36 + 17.0 * (i + 1) / Math.Max(1, controllableFans.Count);
+                double pStart = 25 + 12.0 * i / Math.Max(1, controllableFans.Count);
+                double pEnd = 25 + 12.0 * (i + 1) / Math.Max(1, controllableFans.Count);
                 var rec = await WaitAdaptiveThermalStepAsync(
                     $"CPU 灵敏度 {fan.Name} 85%", "CPU", perturb, new List<FanControlChannel> { fan }, trackGpu: false,
                     useFastExtrap, minDwell * 0.85, maxDwell * 0.75, steadyWindow, profile.AmbientDbfsA, pStart, pEnd, ct);
@@ -668,9 +717,8 @@ public sealed class CalibrationOrchestrator
 
                 var (boardDropPer10, bestBoardId) = ComputeBestBoardSensorCoolingPer10Pct(cpuRef.BoardTemps, rec.BoardTemps, cpuMirrorBoardIds, 40.0);
                 cpuPerFanDelta[fan.Id] = (equivCoolPer10, benchGainPct / 4.0, boardDropPer10, bestBoardId, rec.TimeConstantSec);
-                _log.Info("Stage2", $"CPU 灵敏度 [{fan.Name}]: ΔT={cpuRef.EquilibriumCpuTempC - rec.EquilibriumCpuTempC:F2}°C, 算力 {cpuRef.AvgCpuBenchScore:F0}→{rec.AvgCpuBenchScore:F0} ({benchGainPct:+0.00;-0.00}%), 功耗 {cpuRef.AvgCpuPowerW:F0}→{rec.AvgCpuPowerW:F0}W, 主板最优降温={boardDropPer10:F2}°C/10% => CPU等效={equivCoolPer10:F2}°C/10%");
+                _log.Info("Stage2", $"CPU 灵敏度 [{fan.Name}]: ΔT={cpuRef.EquilibriumCpuTempC - rec.EquilibriumCpuTempC:F2}°C, 算力 {cpuRef.CpuBenchNormalized:F4}x→{rec.CpuBenchNormalized:F4}x ({benchGainPct:+0.00;-0.00}%), 功耗 {cpuRef.AvgCpuPowerW:F0}→{rec.AvgCpuPowerW:F0}W, 主板最优降温={boardDropPer10:F2}°C/10% => CPU等效={equivCoolPer10:F2}°C/10%");
 
-                // Return to 45% anchor between fans to eliminate cross-fan thermal drift!
                 if (i < controllableFans.Count - 1)
                 {
                     cpuRef = await WaitAdaptiveThermalStepAsync(
@@ -678,6 +726,56 @@ public sealed class CalibrationOrchestrator
                         true, reAnchorMin * 0.75, reAnchorMin * 1.3, Math.Min(steadyWindow, 10.0), profile.AmbientDbfsA, pEnd, pEnd, ct);
                 }
             }
+
+            // 2A-2. Multi-step CPU Radiator Inflection Sweep (30% -> 50% -> 70% -> 90%) to find real performance-per-dBA knee!
+            var cpuInflectionMap = new Dictionary<string, (List<CpuInflectionPoint> Curve, double KneePct)>(StringComparer.OrdinalIgnoreCase);
+            var primaryCpuFan = controllableFans
+                .Where(f => f.Role != FanRole.GpuFan)
+                .OrderByDescending(f => (f.Placement == FanPlacement.Top ? 10.0 : 0.0) + (cpuPerFanDelta.TryGetValue(f.Id, out var d) ? d.CpuEquivDegPer10 : 0.0))
+                .FirstOrDefault(f => f.Placement == FanPlacement.Top || (cpuPerFanDelta.TryGetValue(f.Id, out var d) && d.CpuEquivDegPer10 >= 0.25));
+
+            if (primaryCpuFan != null)
+            {
+                _currentlySweepingFanId = primaryCpuFan.Id;
+                _currentlySweepingFanName = primaryCpuFan.Name;
+                var fanAc = profile.FanAcoustics.FirstOrDefault(a => a.FanId.Equals(primaryCpuFan.Id, StringComparison.OrdinalIgnoreCase));
+                float[] kneeSteps = { 30f, 50f, 70f, 90f };
+                double kneeMin = _fastSimulationTiming ? 0.7 : (useFastExtrap ? 18.0 : (isWaterCooling ? 36.0 : 24.0));
+                double kneeMax = _fastSimulationTiming ? 1.5 : (useFastExtrap ? 36.0 : (isWaterCooling ? 65.0 : 45.0));
+                var curvePts = new List<CpuInflectionPoint>();
+
+                _log.Info("Stage2", $"启动 CPU 散热拐点阶梯测算 [{primaryCpuFan.Name}]: 30% -> 50% -> 70% -> 90%");
+                for (int k = 0; k < kneeSteps.Length; k++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    float pct = kneeSteps[k];
+                    var kCmds = new Dictionary<string, float>(midCmds) { [primaryCpuFan.Id] = pct };
+                    double pS = 37 + 11.0 * k / kneeSteps.Length;
+                    double pE = 37 + 11.0 * (k + 1) / kneeSteps.Length;
+                    var kRec = await WaitAdaptiveThermalStepAsync(
+                        $"CPU 拐点阶梯 {primaryCpuFan.Name} {pct:F0}%", "CPU", kCmds, new List<FanControlChannel> { primaryCpuFan }, trackGpu: false,
+                        true, kneeMin, kneeMax, Math.Min(steadyWindow, 14.0), profile.AmbientDbfsA, pS, pE, ct);
+                    profile.ThermalSteps.Add(kRec);
+
+                    double rpmEst = fanAc?.InterpolateRpm(pct) ?? 0;
+                    double dbaEst = fanAc?.InterpolateDeltaDba(pct) ?? kRec.EquilibriumDeltaDba;
+                    curvePts.Add(new CpuInflectionPoint
+                    {
+                        Percent = pct,
+                        Rpm = Math.Round(rpmEst, 0),
+                        BenchNormalized = kRec.CpuBenchNormalized > 0 ? kRec.CpuBenchNormalized : 1.0,
+                        DeltaDba = Math.Round(dbaEst, 2),
+                        CpuPowerW = kRec.AvgCpuPowerW,
+                        CpuTempC = kRec.EquilibriumCpuTempC,
+                        CpuClockMhz = kRec.AvgCpuClockMhz
+                    });
+                }
+
+                double kneePct = FindCpuInflectionKneePercent(curvePts);
+                cpuInflectionMap[primaryCpuFan.Id] = (curvePts, kneePct);
+                _log.Info("Stage2", $"CPU 拐点测算完成 [{primaryCpuFan.Name}]: 推荐效率拐点={kneePct:F0}%, 阶梯={string.Join(", ", curvePts.Select(x => $"{x.Percent:F0}%:{x.BenchNormalized:F4}x(+{x.DeltaDba:F1}dB)"))}");
+            }
+
             _currentlySweepingFanId = null;
             _currentlySweepingFanName = null;
 
@@ -685,15 +783,16 @@ public sealed class CalibrationOrchestrator
             await DelayScaledAsync(2000, ct);
 
             // 2B. GPU Full-Power Burn (FurMark 2 CLI) + Power Gate + Heat Soak
-            Emit("阶段 3-2 烤机散热", "启动 GPU 满载烤机并校验功耗", 55, conv: "校验功耗");
+            Emit("阶段 3-2 烤机散热", "启动 GPU 满载烤机并校验功耗", 49, conv: "校验功耗");
             StartLoad(cpu: 0f, gpu: 1.0f);
-            await WaitForPowerGateAsync(isGpu: true, idlePowerW: profile.IdleGpuPowerW, minRiseW: 50.0, minAbsW: 90.0, progressPct: 57, ct);
+            await WaitForPowerGateAsync(isGpu: true, idlePowerW: profile.IdleGpuPowerW, minRiseW: 50.0, minAbsW: 90.0, progressPct: 50, ct);
 
             var gpuBase = await WaitAdaptiveThermalStepAsync(
                 "GPU 满载基准", "GPU", midCmds, controllableFans, trackGpu: true,
-                useFastExtrap, minDwell, maxDwell, steadyWindow, profile.AmbientDbfsA, 58, 67, ct);
+                useFastExtrap, minDwell, maxDwell, steadyWindow, profile.AmbientDbfsA, 51, 57, ct);
             profile.ThermalSteps.Add(gpuBase);
             profile.BaseGpuLoadBaselineC = gpuBase.EquilibriumGpuTempC;
+            profile.BaseGpuLoadHotspotC = gpuBase.EquilibriumGpuHotspotC;
             profile.PeakGpuClockMhz = Math.Max(profile.PeakGpuClockMhz, gpuBase.AvgGpuClockMhz);
             var gpuLoadBoardTemps = gpuBase.BoardTemps;
 
@@ -704,13 +803,12 @@ public sealed class CalibrationOrchestrator
             }));
             var gpuLow = await WaitAdaptiveThermalStepAsync(
                 "GPU 低速掉频摸底", "GPU", gpuLowCmds, controllableFans, trackGpu: true,
-                useFastExtrap, minDwell * 0.85, maxDwell * 0.85, steadyWindow, profile.AmbientDbfsA, 67, 73, ct, isLowSpeedProbe: true);
+                useFastExtrap, minDwell * 0.85, maxDwell * 0.85, steadyWindow, profile.AmbientDbfsA, 57, 62, ct, isLowSpeedProbe: true);
             profile.ThermalSteps.Add(gpuLow);
 
-            // Re-anchor GPU at 45% right after gpuLow so 85% sensitivity compares against adjacent soaked baseline
             var gpuRef = await WaitAdaptiveThermalStepAsync(
                 "GPU 回归 45% 紧邻基准", "GPU", midCmds, controllableFans, trackGpu: true,
-                true, reAnchorMin, reAnchorMin * 1.6, Math.Min(steadyWindow, 12.0), profile.AmbientDbfsA, 73, 75, ct);
+                true, reAnchorMin, reAnchorMin * 1.6, Math.Min(steadyWindow, 12.0), profile.AmbientDbfsA, 62, 64, ct);
 
             var gpuPerFanDelta = new Dictionary<string, (double GpuEquivDegPer10, double BoardCoolPer10, string? BestBoardId, double Tau)>();
             for (int i = 0; i < controllableFans.Count; i++)
@@ -720,8 +818,8 @@ public sealed class CalibrationOrchestrator
                 _currentlySweepingFanId = fan.Id;
                 _currentlySweepingFanName = fan.Name;
                 var perturb = new Dictionary<string, float>(midCmds) { [fan.Id] = 85f };
-                double pStart = 75 + 15.0 * i / Math.Max(1, controllableFans.Count);
-                double pEnd = 75 + 15.0 * (i + 1) / Math.Max(1, controllableFans.Count);
+                double pStart = 64 + 12.0 * i / Math.Max(1, controllableFans.Count);
+                double pEnd = 64 + 12.0 * (i + 1) / Math.Max(1, controllableFans.Count);
                 var rec = await WaitAdaptiveThermalStepAsync(
                     $"GPU 灵敏度 {fan.Name} 85%", "GPU", perturb, new List<FanControlChannel> { fan }, trackGpu: true,
                     useFastExtrap, minDwell * 0.8, maxDwell * 0.8, steadyWindow, profile.AmbientDbfsA, pStart, pEnd, ct);
@@ -749,28 +847,81 @@ public sealed class CalibrationOrchestrator
             _currentlySweepingFanId = null;
             _currentlySweepingFanName = null;
 
-            // 2C. Dual-load cross-coupling verification
-            Emit("阶段 3-2 烤机散热", "双载积热校验中", 91, conv: "双烤校验");
-            StartLoad(cpu: 0.80f, gpu: 1.0f);
-            var dualCmds = WithPumpPins(controllableFans.ToDictionary(f => f.Id, _ => 60f));
+            // 2C. Thorough 100% CPU + 100% GPU Dual-Load Heat-Soak + Chassis Airflow Fan Calibration (FurMark 2 stays alive!)
+            Emit("阶段 3-2 烤机散热", "启动 100% 双烤充分热浸冷却液与机箱", 77, conv: "双烤热浸");
+            StartLoad(cpu: 1.0f, gpu: 1.0f);
+            var dualCmds = WithPumpPins(controllableFans.ToDictionary(f => f.Id, _ => 55f));
+            double dualSoakMin = _fastSimulationTiming ? 1.2 : (useFastExtrap ? (isWaterCooling ? 50.0 : 32.0) : (isWaterCooling ? 105.0 : 65.0));
+            double dualSoakMax = _fastSimulationTiming ? 2.8 : (useFastExtrap ? (isWaterCooling ? 95.0 : 65.0) : (isWaterCooling ? 190.0 : 125.0));
+
             var dualStep = await WaitAdaptiveThermalStepAsync(
-                "双载积热校验", "Dual", dualCmds, controllableFans, trackGpu: false,
-                true, minDwell * 0.75, maxDwell * 0.7, steadyWindow, profile.AmbientDbfsA, 91, 98, ct);
+                "双烤满载热浸平衡", "Dual", dualCmds, controllableFans, trackGpu: false,
+                useFastExtrap, dualSoakMin, dualSoakMax, steadyWindow, profile.AmbientDbfsA, 77, 87, ct);
             profile.ThermalSteps.Add(dualStep);
             var dualBoardTemps = dualStep.BoardTemps;
 
-            profile.DualLoadCpuPenaltyC = Math.Clamp(dualStep.EquilibriumCpuTempC - cpuBase.EquilibriumCpuTempC + 2.0, 0.5, 12.0);
-            profile.DualLoadGpuPenaltyC = Math.Clamp(dualStep.EquilibriumGpuTempC - gpuBase.EquilibriumGpuTempC + 1.5, 0.5, 10.0);
+            profile.DualLoadCpuBenchRatio = dualStep.CpuBenchNormalized > 0 ? dualStep.CpuBenchNormalized : 1.0;
+            double dualBenchPenaltyEquiv = Math.Max(0, (1.0 - profile.DualLoadCpuBenchRatio) * 100.0) * 1.4;
+            profile.DualLoadCpuPenaltyC = Math.Clamp(Math.Max(dualStep.EquilibriumCpuTempC - cpuBase.EquilibriumCpuTempC, dualBenchPenaltyEquiv), 0.5, 14.0);
+            profile.DualLoadGpuPenaltyC = Math.Clamp(dualStep.EquilibriumGpuTempC - gpuBase.EquilibriumGpuTempC + 1.0, 0.5, 12.0);
+            _log.Info("Stage2", $"双烤满载热浸完成 ({dualStep.DurationSec:F0}s): CPU={dualStep.EquilibriumCpuTempC:F1}°C ({dualStep.AvgCpuPowerW:F0}W, {dualStep.CpuBenchNormalized:F4}x), GPU={dualStep.EquilibriumGpuTempC:F1}°C/Hot={dualStep.EquilibriumGpuHotspotC:F1}°C ({dualStep.AvgGpuPowerW:F0}W), CPU积热惩罚={profile.DualLoadCpuPenaltyC:F1}°C");
+
+            // Dual-Load Chassis Airflow Fan Sensitivity (Rear / Front / Bottom fans under real 500W heat dump!)
+            var dualPerFanDelta = new Dictionary<string, (double BoardDropPer10, string? BestBoardId, double CpuBenchGainPer10, double GpuHotDropPer10, double CombinedScore)>(StringComparer.OrdinalIgnoreCase);
+            var airflowFans = controllableFans
+                .Where(f => f.Role != FanRole.GpuFan && f.Placement != FanPlacement.Top && f.Placement != FanPlacement.Pump)
+                .ToList();
+
+            double airflowMin = _fastSimulationTiming ? 0.8 : (useFastExtrap ? 22.0 : 38.0);
+            double airflowMax = _fastSimulationTiming ? 1.8 : (useFastExtrap ? 45.0 : 75.0);
+
+            for (int a = 0; a < airflowFans.Count; a++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var cf = airflowFans[a];
+                _currentlySweepingFanId = cf.Id;
+                _currentlySweepingFanName = cf.Name;
+
+                double pS = 87 + 11.0 * a / Math.Max(1, airflowFans.Count);
+                double pM = 87 + 11.0 * (a + 0.5) / Math.Max(1, airflowFans.Count);
+                double pE = 87 + 11.0 * (a + 1.0) / Math.Max(1, airflowFans.Count);
+
+                var lowAirCmds = new Dictionary<string, float>(dualCmds) { [cf.Id] = 35f };
+                var lowAirRec = await WaitAdaptiveThermalStepAsync(
+                    $"双烤风道低速 {cf.Name} 35%", "Dual", lowAirCmds, new List<FanControlChannel> { cf }, trackGpu: true,
+                    true, airflowMin, airflowMax, Math.Min(steadyWindow, 15.0), profile.AmbientDbfsA, pS, pM, ct);
+                profile.ThermalSteps.Add(lowAirRec);
+
+                var highAirCmds = new Dictionary<string, float>(dualCmds) { [cf.Id] = 85f };
+                var highAirRec = await WaitAdaptiveThermalStepAsync(
+                    $"双烤风道高速 {cf.Name} 85%", "Dual", highAirCmds, new List<FanControlChannel> { cf }, trackGpu: true,
+                    true, airflowMin, airflowMax, Math.Min(steadyWindow, 15.0), profile.AmbientDbfsA, pM, pE, ct);
+                profile.ThermalSteps.Add(highAirRec);
+
+                var (dBoardPer10, dBestBoardId) = ComputeBestBoardSensorCoolingPer10Pct(lowAirRec.BoardTemps, highAirRec.BoardTemps, cpuMirrorBoardIds, 50.0);
+                double dBenchGainPct = (lowAirRec.AvgCpuBenchScore > 100 && highAirRec.AvgCpuBenchScore > 100)
+                    ? ((highAirRec.AvgCpuBenchScore - lowAirRec.AvgCpuBenchScore) / lowAirRec.AvgCpuBenchScore) * 100.0
+                    : 0.0;
+                double dGpuHotPer10 = Math.Max(
+                    lowAirRec.EquilibriumGpuTempC - highAirRec.EquilibriumGpuTempC,
+                    (lowAirRec.EquilibriumGpuHotspotC - highAirRec.EquilibriumGpuHotspotC) * 0.7) / 5.0;
+                double combinedDual = Math.Max(0, dBoardPer10) + Math.Max(0, dBenchGainPct / 5.0) * 1.4 + Math.Max(0, dGpuHotPer10) * 0.65;
+
+                dualPerFanDelta[cf.Id] = (dBoardPer10, dBestBoardId, dBenchGainPct / 5.0, dGpuHotPer10, combinedDual);
+                _log.Info("Stage2", $"双烤风道标定 [{cf.Name}] (35%→85%): 主板降温={dBoardPer10:F2}°C/10%, CPU算力={dBenchGainPct:+0.00;-0.00}%, GPU等效={dGpuHotPer10:F2}°C/10%, 综合分={combinedDual:F2}");
+            }
+            _currentlySweepingFanId = null;
+            _currentlySweepingFanName = null;
 
             StartLoad(cpu: 0f, gpu: 0f);
 
             LogBoardSensorCorrelation(profile, profile.IdleBoardTemps, cpuLoadBoardTemps, gpuLoadBoardTemps, dualBoardTemps, cpuMirrorBoardIds);
 
             var allAnalyzedFans = controllableFans.Concat(readOnlyFans).ToList();
-            BuildSensitivityAndThrottleModels(profile, allAnalyzedFans, cpuPerFanDelta, gpuPerFanDelta, lowSpeedScoreDeclining);
+            BuildSensitivityAndThrottleModels(profile, allAnalyzedFans, cpuPerFanDelta, gpuPerFanDelta, dualPerFanDelta, cpuInflectionMap, lowSpeedScoreDeclining);
 
-            profile.CompletedStage = Math.Max(profile.CompletedStage, 2);
-            Emit("阶段 3-2 烤机散热", "阶段 3-2 完成，请查看散热报告后进入下一步", 100, ReadAugmentedSnapshot(_ambientDbfsA), "等待确认");
+            profile.CompletedStage = 2;
+            Emit("阶段 3-2 烤机散热", "阶段 3-2 完成，请查看散热报告后进入阶段 3-3", 100, ReadAugmentedSnapshot(_ambientDbfsA), "等待确认");
             return profile;
         }
         finally
@@ -832,7 +983,8 @@ public sealed class CalibrationOrchestrator
         string statusPrefix,
         double progressPct,
         CancellationToken ct,
-        float? stage1IdleCpuGuardC = null)
+        float? stage1IdleCpuGuardC = null,
+        bool forceInitialDropWait = false)
     {
         double ambRef = _hasAmbientBaseline ? _ambientDbfsA : double.NaN;
         var beforeSnap = ReadAugmentedSnapshot(ambRef);
@@ -850,9 +1002,14 @@ public sealed class CalibrationOrchestrator
         // Wait initial PWM + driver response delay
         await Task.Delay(1300, ct);
 
-        bool hasLargeDrop = watchedFans.Any(f =>
-            (commands.TryGetValue(f.Id, out var tp) ? tp : f.CurrentPercent) - prevCmds.GetValueOrDefault(f.Id, 50f) <= -40f);
-        int maxWaitMs = hasLargeDrop ? 14500 : 9500;
+        bool hasLargeDrop = forceInitialDropWait || watchedFans.Any(f =>
+        {
+            float tp = commands.TryGetValue(f.Id, out var c) ? c : f.CurrentPercent;
+            double sr = startRpms.GetValueOrDefault(f.Id, f.CurrentRpm);
+            return (tp - prevCmds.GetValueOrDefault(f.Id, 50f) <= -35f) || (sr >= 850 && tp <= 25f);
+        });
+        int maxWaitMs = hasLargeDrop ? 16500 : 9500;
+        int minInitialWaitMs = forceInitialDropWait ? 5200 : 0;
 
         var sw = Stopwatch.StartNew();
         var history = watchedFans.ToDictionary(f => f.Id, _ => new Queue<double>());
@@ -864,14 +1021,14 @@ public sealed class CalibrationOrchestrator
             snap = ReadAugmentedSnapshot(ambRef);
             CheckWatchdogOrThrow(snap);
 
-            // Early exit to Stage 1 pump rescue guard before CPU gets anywhere near 95°C watchdog!
+            // Early exit to Stage 1 pump rescue guard before CPU gets anywhere near watchdog!
             if (stage1IdleCpuGuardC.HasValue && snap.CpuTempC >= stage1IdleCpuGuardC.Value)
             {
                 _log.Warn("PumpGuard", $"等待转速期间空载 CPU 升至 {snap.CpuTempC:F1}°C (≥ {stage1IdleCpuGuardC.Value:F0}°C)，立即中断等待交由水泵保护接管");
                 break;
             }
 
-            bool allSettled = true;
+            bool allSettled = sw.ElapsedMilliseconds >= minInitialWaitMs;
             var statusParts = new List<string>();
 
             foreach (var f in watchedFans)
@@ -887,10 +1044,10 @@ public sealed class CalibrationOrchestrator
 
                 bool hasMovedOrFlat = true;
                 double pctDelta = targetPct - prevPct;
-                // If we commanded a large drop (>=25%) and fan was spinning fast, don't accept premature settle before RPM actually begins dropping!
-                if (pctDelta <= -25 && startRpm > 800 && curRpm > startRpm * 0.92 && sw.ElapsedMilliseconds < 4500)
+                // Detect large deceleration both by command delta AND by real high RPM commanded to low PWM!
+                bool isLargeDrop = pctDelta <= -25 || (startRpm >= 850 && targetPct <= 25);
+                if (isLargeDrop && startRpm > 800 && curRpm > startRpm * 0.85 && sw.ElapsedMilliseconds < 8500)
                     hasMovedOrFlat = false;
-                // Similarly for a large ramp up (>=25%)
                 if (pctDelta >= 25 && startRpm < 1800 && curRpm < startRpm + 80 && sw.ElapsedMilliseconds < 4500)
                     hasMovedOrFlat = false;
 
@@ -1265,13 +1422,14 @@ public sealed class CalibrationOrchestrator
         double avgCpuW = TailAvg(cpuPowers, 6);
         double avgGpuW = TailAvg(gpuPowers, 6);
         double avgBench = TailAvg(cpuScoreSeries.Select(p => p.Score).ToList(), 6);
+        double normBench = (_cpuBenchRefScore > 10 && avgBench > 10) ? Math.Round(avgBench / _cpuBenchRefScore, 4) : 0.0;
         double benchSlopePctPerSec = ComputeScoreSlopePctPerSec(cpuScoreSeries);
 
         var avgBoardTemps = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var (bId, list) in boardSamples)
             avgBoardTemps[bId] = Math.Round(TailAvg(list, 4), 2);
 
-        _log.Info("Stage2", $"{phaseName} 完成 ({sw.Elapsed.TotalSeconds:F1}s): CPU={eqCpu:F1}°C ({avgCpuW:F0}W, {TailAvg(cpuClocks, 6):F0}MHz, Bench={avgBench:F0}pts, Slope={benchSlopePctPerSec:+0.00;-0.00}%/s), GPU={eqGpu:F1}°C (Hot={TailAvg(gpuHotTemps, 4):F1}°C, {avgGpuW:F0}W, {TailAvg(gpuClocks, 6):F0}MHz), τ={eval.TimeConstantSec:F0}s");
+        _log.Info("Stage2", $"{phaseName} 完成 ({sw.Elapsed.TotalSeconds:F1}s): CPU={eqCpu:F1}°C ({avgCpuW:F0}W, {TailAvg(cpuClocks, 6):F0}MHz, Bench={(normBench > 0 ? $"{normBench:F4}x" : $"{avgBench:F0}pts")}, Slope={benchSlopePctPerSec:+0.00;-0.00}%/s), GPU={eqGpu:F1}°C (Hot={TailAvg(gpuHotTemps, 4):F1}°C, {avgGpuW:F0}W, {TailAvg(gpuClocks, 6):F0}MHz), τ={eval.TimeConstantSec:F0}s");
 
         return new ThermalStepRecord
         {
@@ -1291,6 +1449,7 @@ public sealed class CalibrationOrchestrator
             AvgCpuPowerW = Math.Round(avgCpuW, 1),
             AvgGpuPowerW = Math.Round(avgGpuW, 1),
             AvgCpuBenchScore = Math.Round(avgBench, 1),
+            CpuBenchNormalized = normBench,
             CpuBenchSlopePctPerSec = Math.Round(benchSlopePctPerSec, 3),
             BoardTemps = avgBoardTemps,
             CpuThrottled = cpuThrottled,
@@ -1414,11 +1573,46 @@ public sealed class CalibrationOrchestrator
         return p;
     }
 
+    /// <summary>
+    /// Finds the optimal efficiency knee (%) along the stepped CPU radiator inflection curve
+    /// where marginal performance gain (normalized bench + power + thermal relief) per added dBA peaks before diminishing returns.
+    /// </summary>
+    private static double FindCpuInflectionKneePercent(List<CpuInflectionPoint> pts)
+    {
+        if (pts.Count < 2) return 65.0;
+        var ordered = pts.OrderBy(p => p.Percent).ToList();
+
+        double bestKnee = ordered[Math.Min(1, ordered.Count - 1)].Percent;
+        double bestEfficiency = -1.0;
+
+        for (int i = 1; i < ordered.Count; i++)
+        {
+            var prev = ordered[i - 1];
+            var cur = ordered[i];
+            double benchGainPct = (cur.BenchNormalized - prev.BenchNormalized) * 100.0;
+            double tempReliefC = prev.CpuTempC - cur.CpuTempC;
+            double powerGainPct = prev.CpuPowerW > 30 ? ((cur.CpuPowerW - prev.CpuPowerW) / prev.CpuPowerW) * 100.0 : 0.0;
+            double totalBenefit = Math.Max(0, benchGainPct) * 2.5 + Math.Max(0, tempReliefC) * 0.6 + Math.Max(0, powerGainPct) * 0.4;
+            double addedDba = Math.Max(0.4, cur.DeltaDba - prev.DeltaDba);
+            double efficiency = totalBenefit / addedDba;
+
+            if (totalBenefit >= 0.15 && efficiency >= bestEfficiency * 0.72)
+            {
+                bestEfficiency = Math.Max(bestEfficiency, efficiency);
+                bestKnee = cur.Percent;
+            }
+        }
+
+        return Math.Clamp(bestKnee, 45.0, 82.0);
+    }
+
     private void BuildSensitivityAndThrottleModels(
         CalibrationProfile profile,
         List<FanControlChannel> analyzedFans,
         Dictionary<string, (double CpuEquivDegPer10, double BenchGainPctPer10, double BoardCoolPer10, string? BestBoardId, double Tau)> cpuDelta,
         Dictionary<string, (double GpuEquivDegPer10, double BoardCoolPer10, string? BestBoardId, double Tau)> gpuDelta,
+        Dictionary<string, (double BoardDropPer10, string? BestBoardId, double CpuBenchGainPer10, double GpuHotDropPer10, double CombinedScore)> dualDelta,
+        Dictionary<string, (List<CpuInflectionPoint> Curve, double KneePct)> cpuInflectionMap,
         bool lowSpeedScoreDeclining)
     {
         profile.FanSensitivities.Clear();
@@ -1430,11 +1624,20 @@ public sealed class CalibrationOrchestrator
                 cpuDelta.TryGetValue(fan.Id, out var cv) ? cv : (0.0, 0.0, 0.0, null, 20.0);
             (double GpuEquivDegPer10, double BoardCoolPer10, string? BestBoardId, double Tau) g =
                 gpuDelta.TryGetValue(fan.Id, out var gv) ? gv : (0.0, 0.0, null, 15.0);
+            (double BoardDropPer10, string? BestBoardId, double CpuBenchGainPer10, double GpuHotDropPer10, double CombinedScore) d =
+                dualDelta.TryGetValue(fan.Id, out var dv) ? dv : (0.0, null, 0.0, 0.0, 0.0);
 
             double cpuEff = Math.Max(0, c.CpuEquivDegPer10);
             double gpuEff = Math.Max(0, g.GpuEquivDegPer10);
-            double boardEff = Math.Max(0, Math.Max(c.BoardCoolPer10, g.BoardCoolPer10));
-            string? bestBoardId = c.BoardCoolPer10 >= g.BoardCoolPer10 ? c.BestBoardId : g.BestBoardId;
+            double boardEff = Math.Max(0, Math.Max(Math.Max(c.BoardCoolPer10, g.BoardCoolPer10), d.BoardDropPer10));
+
+            // Merge 500W dual-load exhaust benefit for chassis airflow fans!
+            if (d.CpuBenchGainPer10 > 0.05) cpuEff = Math.Max(cpuEff, d.CpuBenchGainPer10 * 1.6);
+            if (d.GpuHotDropPer10 > 0.15) gpuEff = Math.Max(gpuEff, d.GpuHotDropPer10);
+
+            string? bestBoardId = d.BoardDropPer10 >= Math.Max(c.BoardCoolPer10, g.BoardCoolPer10) && !string.IsNullOrEmpty(d.BestBoardId)
+                ? d.BestBoardId
+                : (c.BoardCoolPer10 >= g.BoardCoolPer10 ? c.BestBoardId : g.BestBoardId);
             TempSensorInfo? bestBoardSensor = (!string.IsNullOrEmpty(bestBoardId) && sensorMap.TryGetValue(bestBoardId, out var bs)) ? bs : null;
 
             if (fan.Role == FanRole.GpuFan)
@@ -1449,9 +1652,11 @@ public sealed class CalibrationOrchestrator
 
             DominantHeatSource dom;
             if (fan.Role == FanRole.GpuFan) dom = DominantHeatSource.Gpu;
-            else if (cpuEff < 0.25 && gpuEff < 0.25 && boardEff >= 0.35 && !string.IsNullOrEmpty(bestBoardSensor?.FanControlId))
+            else if (d.CombinedScore >= 0.35 && boardEff >= 0.30 && !string.IsNullOrEmpty(bestBoardSensor?.FanControlId) && cpuEff < 0.35 && gpuEff < 0.35)
                 dom = DominantHeatSource.Board;
-            else if (cpuEff < 0.25 && gpuEff < 0.25 && boardEff < 0.35)
+            else if (cpuEff < 0.25 && gpuEff < 0.25 && boardEff >= 0.30 && !string.IsNullOrEmpty(bestBoardSensor?.FanControlId))
+                dom = DominantHeatSource.Board;
+            else if (cpuEff < 0.25 && gpuEff < 0.25 && boardEff < 0.30 && d.CombinedScore < 0.35)
                 dom = DominantHeatSource.LowImpact;
             else if (cpuW >= 0.72) dom = DominantHeatSource.Cpu;
             else if (gpuW >= 0.72) dom = DominantHeatSource.Gpu;
@@ -1460,15 +1665,20 @@ public sealed class CalibrationOrchestrator
             bool cpuBenchDecayRelevant = lowSpeedScoreDeclining &&
                 (fan.Placement == FanPlacement.Top || dom == DominantHeatSource.Cpu || dom == DominantHeatSource.Mixed);
 
+            cpuInflectionMap.TryGetValue(fan.Id, out var infl);
+
             profile.FanSensitivities.Add(new FanThermalSensitivity
             {
                 FanId = fan.Id,
                 FanName = fan.Name,
-                CpuCoolingDegPer10Pct = Math.Round(c.CpuEquivDegPer10, 2),
-                GpuCoolingDegPer10Pct = Math.Round(fan.Role == FanRole.GpuFan ? gpuEff : g.GpuEquivDegPer10, 2),
+                CpuCoolingDegPer10Pct = Math.Round(cpuEff, 2),
+                GpuCoolingDegPer10Pct = Math.Round(fan.Role == FanRole.GpuFan ? gpuEff : gpuEff, 2),
                 VrmCoolingDegPer10Pct = Math.Round(boardEff, 2),
                 BoardCoolingDegPer10Pct = Math.Round(boardEff, 2),
-                BenchGainPctPer10Pct = Math.Round(c.BenchGainPctPer10, 2),
+                BenchGainPctPer10Pct = Math.Round(Math.Max(c.BenchGainPctPer10, d.CpuBenchGainPer10), 2),
+                DualLoadCoolingScore = Math.Round(d.CombinedScore, 2),
+                OptimalKneePercent = infl.Curve != null ? Math.Round(infl.KneePct, 1) : 0,
+                CpuInflectionCurve = infl.Curve ?? new List<CpuInflectionPoint>(),
                 BestBoardSensorId = bestBoardSensor?.Id,
                 BestBoardSensorFanControlId = bestBoardSensor?.FanControlId,
                 BestBoardSensorName = bestBoardSensor?.Name,
@@ -1479,7 +1689,7 @@ public sealed class CalibrationOrchestrator
                 GpuWeight = Math.Round(gpuW, 2)
             });
 
-            _log.Info("Stage2", $"热耦合归类 [{fan.Name}]: Dom={dom}, CPU={cpuEff:F2}°C/10%, Bench={c.BenchGainPctPer10:+0.00;-0.00}%/10%, GPU={gpuEff:F2}°C/10%, Board={boardEff:F2}°C/10% ({bestBoardSensor?.Name ?? "无"})");
+            _log.Info("Stage2", $"热耦合归类 [{fan.Name}]: Dom={dom}, CPU={cpuEff:F2}°C/10%, Bench={Math.Max(c.BenchGainPctPer10, d.CpuBenchGainPer10):+0.00;-0.00}%/10%, GPU={gpuEff:F2}°C/10%, Board={boardEff:F2}°C/10% ({bestBoardSensor?.Name ?? "无"}), DualScore={d.CombinedScore:F2}, Knee={infl.KneePct:F0}%");
         }
 
         double peakCpu = Math.Max(1.0, profile.PeakCpuClockMhz);
@@ -1572,6 +1782,9 @@ public sealed class CalibrationOrchestrator
         snap.CpuBenchScore = _hw.Mode == ControlBackendMode.Simulated
             ? Math.Round(snap.CpuClockMhz * 1.85, 1)
             : Math.Round(_cpuStress.CurrentBenchScore, 1);
+        snap.CpuBenchNormalized = (_cpuBenchRefScore > 10 && snap.CpuBenchScore > 10)
+            ? Math.Round(snap.CpuBenchScore / _cpuBenchRefScore, 4)
+            : 0.0;
 
         if (_hw.Mode != ControlBackendMode.Simulated && _audio != null && _audio.IsConnected)
         {

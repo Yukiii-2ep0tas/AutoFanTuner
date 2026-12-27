@@ -125,12 +125,24 @@ public sealed class ThermalStepRecord
     public double AvgCpuPowerW { get; set; }
     public double AvgGpuPowerW { get; set; }
     public double AvgCpuBenchScore { get; set; }
+    public double CpuBenchNormalized { get; set; }
     public double CpuBenchSlopePctPerSec { get; set; }
     public Dictionary<string, double> BoardTemps { get; set; } = new();
     public bool CpuThrottled { get; set; }
     public bool GpuThrottled { get; set; }
     public double EquilibriumDeltaDba { get; set; }
     public double DurationSec { get; set; }
+}
+
+public sealed class CpuInflectionPoint
+{
+    public double Percent { get; set; }
+    public double Rpm { get; set; }
+    public double BenchNormalized { get; set; }
+    public double DeltaDba { get; set; }
+    public double CpuPowerW { get; set; }
+    public double CpuTempC { get; set; }
+    public double CpuClockMhz { get; set; }
 }
 
 public sealed class FanThermalSensitivity
@@ -142,6 +154,9 @@ public sealed class FanThermalSensitivity
     public double VrmCoolingDegPer10Pct { get; set; }
     public double BenchGainPctPer10Pct { get; set; }
     public double BoardCoolingDegPer10Pct { get; set; }
+    public double DualLoadCoolingScore { get; set; }
+    public double OptimalKneePercent { get; set; }
+    public List<CpuInflectionPoint> CpuInflectionCurve { get; set; } = new();
     public string? BestBoardSensorId { get; set; }
     public string? BestBoardSensorFanControlId { get; set; }
     public string? BestBoardSensorName { get; set; }
@@ -179,7 +194,7 @@ public sealed class DynamicTransientProfile
 
 public sealed class CalibrationProfile
 {
-    public string SchemaVersion { get; set; } = "4.0";
+    public string SchemaVersion { get; set; } = "4.1";
     public int CompletedStage { get; set; } = 3;
     public string CoolingType { get; set; } = "water";
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
@@ -198,9 +213,12 @@ public sealed class CalibrationProfile
     public Dictionary<string, string> BoardSensorRoles { get; set; } = new();
     public double BaseCpuLoadBaselineC { get; set; } = 74.0;
     public double BaseGpuLoadBaselineC { get; set; } = 68.0;
+    public double BaseGpuLoadHotspotC { get; set; } = 85.0;
+    public double BaseCpuBenchScore { get; set; }
     public double PeakCpuClockMhz { get; set; } = 5200.0;
     public double PeakCpuBenchScore { get; set; }
     public double PeakGpuClockMhz { get; set; } = 2950.0;
+    public double DualLoadCpuBenchRatio { get; set; } = 1.0;
 
     public string PrimaryCpuTempSensorId { get; set; } = string.Empty;
     public string PrimaryCpuTempFanControlId { get; set; } = string.Empty;

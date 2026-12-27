@@ -550,7 +550,7 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
   const dc = pc.createDataChannel("autofan-metrics", { ordered: false, maxRetransmits: 0 });
   dc.onopen = () => {
     statusEl.textContent = "直连成功";
-    statusEl.style.color = "#34d399";
+    statusEl.style.color = "#1a73e8";
     setAudioPill("smartphone", "手机直连", "ok");
     setDot("dotStep2", "ok");
   };
@@ -899,8 +899,10 @@ function updateCalibrationProgress(ev) {
 
     document.getElementById("kpiCpuTemp").innerHTML = `${s.cpuTempC.toFixed(1)} <small>°C</small>`;
     document.getElementById("kpiCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
-    if (s.cpuBenchScore > 0) {
-      document.getElementById("kpiCpuScore").innerHTML = `${Math.round(s.cpuBenchScore)} <small>pts</small>`;
+    if (s.cpuBenchNormalized > 0) {
+      document.getElementById("kpiCpuScore").innerHTML = `${s.cpuBenchNormalized.toFixed(3)} <small>x</small>`;
+    } else if (s.cpuBenchScore > 0) {
+      document.getElementById("kpiCpuScore").innerHTML = `1.000 <small>x</small>`;
     }
     document.getElementById("kpiBoardTemp").innerHTML = s.vrmOrBoardTempC > 0 ? `${s.vrmOrBoardTempC.toFixed(0)} <small>°C</small>` : `-- <small>°C</small>`;
     document.getElementById("kpiGpuTemp").innerHTML = `${s.gpuTempC.toFixed(1)} <small>°C</small>`;
@@ -927,7 +929,9 @@ function handleStageCompleted(data) {
   if (data.fans) state.fans = data.fans.filter(f => !f.isHidden);
   if (data.profile) {
     state.profile = data.profile;
-    state.completedStage = Math.max(state.completedStage, data.stage || data.profile.completedStage || 0);
+    // Reset completedStage cleanly on fresh Stage 1 / Stage 2 runs so Stage 3-3 is never skipped!
+    state.completedStage = data.stage || data.profile.completedStage || 0;
+    if (state.completedStage < 3) setDot("dotStep4", "");
     (data.profile.fanAcoustics || []).forEach(ac => {
       if (ac.role === "GpuFan") state.placements[ac.fanId] = "Gpu";
       else if (ac.suspectedPump || ac.placement === "Pump") state.placements[ac.fanId] = "Pump";
@@ -1038,6 +1042,15 @@ function applyPresetUi(preset, triggerSolve) {
   if (triggerSolve) solveNow(false);
 }
 
+let solveDebounceTimer = null;
+function scheduleSolve(overrideSliders) {
+  if (solveDebounceTimer) clearTimeout(solveDebounceTimer);
+  solveDebounceTimer = setTimeout(() => {
+    solveDebounceTimer = null;
+    solveNow(overrideSliders);
+  }, 60);
+}
+
 ["slNoiseTol", "slTempTol", "slAmbOffset"].forEach(id => {
   document.getElementById(id).addEventListener("input", () => {
     const n = Number(document.getElementById("slNoiseTol").value);
@@ -1053,7 +1066,7 @@ function applyPresetUi(preset, triggerSolve) {
       state.activePreset = "Custom";
       document.querySelectorAll("#presetSegment .seg-btn").forEach(b => b.classList.remove("active"));
     }
-    solveNow(true);
+    scheduleSolve(true);
   });
 });
 
@@ -1238,7 +1251,7 @@ document.getElementById("btnNextTo2").addEventListener("click", () => goStep(2))
 document.getElementById("btnBackTo1").addEventListener("click", () => goStep(1));
 document.getElementById("btnNextTo3").addEventListener("click", () => {
   if (!state.audioConnected && HAS_WEBVIEW) {
-    showResultDialog("warn", "尚未连接收音设备", "请先连接手机或电脑麦克风，确认顶部「已连接收音设备」亮绿后再进入测算。", false);
+    showResultDialog("warn", "尚未连接收音设备", "请先连接手机或电脑麦克风，确认顶部「已连接收音设备」亮蓝后再进入测算。", false);
     return;
   }
   goStep(3);
@@ -1373,7 +1386,7 @@ async function mockPreviewRpc(action, payload) {
     document.getElementById("railGpuTemp").textContent = "56.0 °C";
     document.getElementById("kpiCpuTemp").innerHTML = `68.5 <small>°C</small>`;
     document.getElementById("kpiCpuPower").innerHTML = `174 <small>W</small>`;
-    document.getElementById("kpiCpuScore").innerHTML = `9420 <small>pts</small>`;
+    document.getElementById("kpiCpuScore").innerHTML = `1.007 <small>x</small>`;
     document.getElementById("kpiBoardTemp").innerHTML = `44 <small>°C</small>`;
     document.getElementById("kpiGpuTemp").innerHTML = `56.0 <small>°C</small>`;
     document.getElementById("kpiGpuPower").innerHTML = `339 <small>W</small>`;
