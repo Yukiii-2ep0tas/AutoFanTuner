@@ -56,8 +56,14 @@ public sealed class FanControlExporter
         {
             if (plan.IsLockedPump)
             {
-                // Preserve locked pump curve untouched; only create a flat curve if none exists
-                EnsureControlUpdated(controlsArray, plan, updateCurveBinding: false);
+                // Preserve existing pump curve when a base config exists; in out-of-box mode create & bind a 100% flat curve!
+                bool hasCurveInBase = curvesArray.Any(c =>
+                    string.Equals(c?["Name"]?.GetValue<string>(), plan.PrimaryCurveName, StringComparison.OrdinalIgnoreCase));
+                if (!hasCurveInBase)
+                {
+                    curvesArray.Add(BuildFlatCurveNode(plan.PrimaryCurveName, plan.FlatPercent));
+                }
+                EnsureControlUpdated(controlsArray, plan, updateCurveBinding: !hasCurveInBase);
                 continue;
             }
 
@@ -101,7 +107,7 @@ public sealed class FanControlExporter
             var fanSensors = new JsonArray();
             foreach (var plan in optimization.FanPlans)
             {
-                var rpmId = plan.FanControlId.Replace("/control/", "/fan/");
+                var rpmId = DeriveFanSensorId(plan.FanControlId);
                 fanSensors.Add(new JsonObject
                 {
                     ["Identifier"] = rpmId,
@@ -317,7 +323,7 @@ public sealed class FanControlExporter
                 ["Enable"] = true,
                 ["SelectedFanCurve"] = null,
                 ["SelectedOffset"] = 0,
-                ["PairedFanSensor"] = null,
+                ["PairedFanSensor"] = new JsonObject { ["Identifier"] = DeriveFanSensorId(plan.FanControlId) },
                 ["SelectedStart"] = Math.Round(plan.StartPercent),
                 ["SelectedStop"] = Math.Round(plan.StopPercent),
                 ["MinimumPercent"] = 0,
@@ -352,6 +358,14 @@ public sealed class FanControlExporter
             }
             existing["Calibration"] = calArr;
         }
+    }
+
+    private static string DeriveFanSensorId(string controlId)
+    {
+        if (string.IsNullOrWhiteSpace(controlId)) return controlId;
+        if (controlId.EndsWith("/control", StringComparison.OrdinalIgnoreCase))
+            return controlId[..^"/control".Length] + "/fan";
+        return controlId.Replace("/control/", "/fan/", StringComparison.OrdinalIgnoreCase);
     }
 
     private static JsonNode CreateMinimalRoot() => new JsonObject
