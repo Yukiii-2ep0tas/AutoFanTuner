@@ -15,15 +15,14 @@
     .pill.ok { background: rgba(52,211,153,0.18); color: #34d399; }
     .btn { width: 100%; border: none; border-radius: 12px; padding: 14px; font-size: 15px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
     .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; }
-    .btn-warn { background: rgba(251,191,36,0.16); border: 1px solid rgba(251,191,36,0.45); color: #fbbf24; }
     .btn:disabled { opacity: 0.4; }
-    .meter { background: var(--card2); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-    .big-row { display: flex; align-items: baseline; justify-content: space-between; }
-    .big { font-size: 36px; font-weight: 800; color: #38bdf8; font-variant-numeric: tabular-nums; }
+    .meter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .mcard { background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .mcard span { font-size: 12px; color: var(--dim); }
+    .mcard strong { font-size: 24px; font-weight: 800; color: #38bdf8; font-variant-numeric: tabular-nums; }
+    .mcard small { font-size: 12px; font-weight: 500; color: var(--dim); }
     .bar { height: 10px; background: #0a1020; border-radius: 99px; overflow: hidden; }
     .fill { height: 100%; width: 4%; background: linear-gradient(90deg, #34d399, #38bdf8, #fb7185); }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px; color: var(--dim); }
-    .grid strong { color: var(--text); }
     svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
   </style>
 </head>
@@ -37,25 +36,22 @@
       <span id="status" class="pill">未连接</span>
     </div>
 
-    <div class="meter">
-      <div class="big-row">
-        <span style="font-size:13px;color:#cbd5e1;">A-计权</span>
-        <div><span id="dbVal" class="big">-70.0</span> <span style="font-size:12px;color:#cbd5e1;">dBFS(A)</span></div>
+    <div class="meter-grid">
+      <div class="mcard">
+        <span>A-计权声压</span>
+        <strong id="dbVal">-70.0 <small>dBFS</small></strong>
       </div>
-      <div class="bar"><div id="barFill" class="fill"></div></div>
-      <div class="grid">
-        <div>主频 <strong id="hzVal">0</strong> Hz</div>
-        <div>突出度 <strong id="tonVal">0.0</strong> dB</div>
+      <div class="mcard">
+        <span>主频峰</span>
+        <strong id="hzVal">0 <small>Hz</small></strong>
       </div>
     </div>
+
+    <div class="bar"><div id="barFill" class="fill"></div></div>
 
     <button id="btnStart" class="btn btn-primary">
       <svg viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>
       <span>开启麦克风</span>
-    </button>
-    <button id="btnAnnoyed" class="btn btn-warn" disabled>
-      <svg viewBox="0 0 24 24"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a3.5 3.5 0 1 1-7 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></svg>
-      <span>开始觉得吵</span>
     </button>
   </div>
   <script>
@@ -82,52 +78,40 @@
         const freqBuf = new Float32Array(analyser.frequencyBinCount);
         running = true;
         document.getElementById("btnStart").disabled = true;
-        document.getElementById("btnAnnoyed").disabled = false;
         statusEl.textContent = "收音中";
         statusEl.className = "pill ok";
 
         setInterval(async () => {
           analyser.getFloatTimeDomainData(timeBuf);
-          analyser.getFloatFrequencyData(freqBuf);
           let sumSq = 0;
           for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i];
           const rms = Math.sqrt(sumSq / timeBuf.length);
-          const dbfsA = 20 * Math.log10(Math.max(rms, 1e-6)) + 2.0;
+          const dbfsA = Math.max(-90, 20 * Math.log10(Math.max(rms, 1e-6)));
 
+          analyser.getFloatFrequencyData(freqBuf);
           const binHz = ctx.sampleRate / analyser.fftSize;
-          const minBin = Math.max(2, Math.floor(80 / binHz));
-          const maxBin = Math.min(freqBuf.length - 4, Math.floor(6000 / binHz));
-          let bestProm = 0, bestHz = 0;
-          for (let i = minBin + 4; i <= maxBin - 4; i++) {
-            let sum = 0, cnt = 0;
-            for (let k = i - 6; k <= i + 6; k++) {
-              if (Math.abs(k - i) <= 1) continue;
-              sum += freqBuf[k]; cnt++;
-            }
-            const prom = freqBuf[i] - (sum / cnt);
-            if (prom > bestProm) { bestProm = prom; bestHz = i * binHz; }
+          let peakBin = 4, peakVal = -140;
+          for (let i = Math.ceil(150 / binHz); i < Math.min(freqBuf.length, Math.floor(6000 / binHz)); i++) {
+            if (freqBuf[i] > peakVal) { peakVal = freqBuf[i]; peakBin = i; }
           }
+          const peakHz = peakBin * binHz;
 
-          document.getElementById("dbVal").textContent = dbfsA.toFixed(1);
-          document.getElementById("hzVal").textContent = Math.round(bestHz);
-          document.getElementById("tonVal").textContent = bestProm.toFixed(1);
+          document.getElementById("dbVal").innerHTML = `${dbfsA.toFixed(1)} <small>dBFS</small>`;
+          document.getElementById("hzVal").innerHTML = `${Math.round(peakHz)} <small>Hz</small>`;
           document.getElementById("barFill").style.width = `${Math.max(3, Math.min(100, ((dbfsA + 70) / 60) * 100))}%`;
 
           try {
             await fetch("/api/metric", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ dbfsA: +dbfsA.toFixed(2), rawDbfs: +dbfsA.toFixed(2), peakHz: +bestHz.toFixed(1), tonalityDb: +bestProm.toFixed(2) })
+              body: JSON.stringify({ dbfsA, rawDbfs: dbfsA, peakHz, tonalityDb: 0 })
             });
-          } catch { }
-        }, 160);
-      } catch (e) {
-        statusEl.textContent = "权限失败";
+          } catch {}
+        }, 125);
+      } catch (err) {
+        statusEl.textContent = "授权失败";
+        alert("无法获取麦克风权限：" + err.message);
       }
-    });
-
-    document.getElementById("btnAnnoyed").addEventListener("click", async () => {
-      await fetch("/api/metric", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ annoyed: true }) });
     });
   </script>
 </body>

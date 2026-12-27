@@ -24,14 +24,16 @@ public class EndToEndCalibrationAndSolverTests
 
         var profile = await orch.RunFullCalibrationAsync(mode, fanControlBaseConfigPath: null, CancellationToken.None);
 
-        // 1. Pump must remain locked
+        // 1. Pump must remain locked and GPU auto-placed without drag
         var pump = profile.FanAcoustics.Single(f => f.Role == FanRole.Pump);
         Assert.True(pump.IsLocked);
+        var gpuAc = profile.FanAcoustics.Single(f => f.Role == FanRole.GpuFan);
+        Assert.Equal(FanPlacement.Gpu, gpuAc.Placement);
 
-        // 2. Resonance bands caught on Back Fan (~50%) and/or GPU (~75%)
+        // 2. Resonance band detection intentionally removed in v4.0; CPU benchmark throughput recorded
         var backAc = profile.FanAcoustics.Single(f => f.FanId.EndsWith("/control/5"));
-        Assert.NotEmpty(backAc.ResonanceBands);
-        Assert.Contains(backAc.ResonanceBands, b => b.StartPercent <= 52 && b.EndPercent >= 48);
+        Assert.Empty(backAc.ResonanceBands);
+        Assert.True(profile.PeakCpuBenchScore > 100, "Expected live CPU benchmark score during Stage 2 burn");
 
         // 3. MIMO thermal sensitivity discovered automatically without physical position labels
         var radSens = profile.FanSensitivities.Single(s => s.FanId.EndsWith("/control/0"));
@@ -54,10 +56,13 @@ public class EndToEndCalibrationAndSolverTests
         Assert.True(perf.EstimatedFullLoadCpuTempC <= quiet.EstimatedFullLoadCpuTempC + 0.5);
         Assert.True(perf.EstimatedFullLoadGpuTempC <= quiet.EstimatedFullLoadGpuTempC + 0.5);
 
-        // 5. All curve points strictly monotonic & bounded [0, 100]
+        // 5. No unlocked fan gets a dumb Flat curve; all curve points strictly monotonic & no middle dots
         foreach (var plan in balanced.FanPlans)
         {
             Assert.False(string.IsNullOrWhiteSpace(plan.Explanation));
+            Assert.DoesNotContain("·", plan.Explanation);
+            if (!plan.IsLockedPump)
+                Assert.NotEqual(ExportedCurveType.Flat, plan.CurveType);
             foreach (var curve in plan.Curves)
             {
                 Assert.True(curve.Points.Count >= 4);

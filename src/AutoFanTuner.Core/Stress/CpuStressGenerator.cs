@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -5,8 +6,9 @@ using System.Runtime.Intrinsics.X86;
 namespace AutoFanTuner.Core.Stress;
 
 /// <summary>
-/// Full-power multi-port AVX2/FMA + L1/L2 cache pressure CPU burner (all logical cores, ZERO Thread.Sleep!).
-/// Designed to break execution-port dependency chains and pull true full CPU Package PPT wattage.
+/// Full-power multi-port AVX2/FMA + L1/L2 cache pressure CPU burner (all logical cores, ZERO Thread.Sleep!)
+/// with built-in zero-contention real-time multi-core throughput benchmark scoring (CPU-Z Bench style).
+/// Captures true AMD PBO / Intel thermal-limit performance gains &amp; slow-decay inflection points even when Tdie stays flat!
 /// </summary>
 public sealed class CpuStressGenerator : IStressGenerator
 {
@@ -15,9 +17,17 @@ public sealed class CpuStressGenerator : IStressGenerator
     private volatile float _intensity;
     private readonly int _threadCount;
 
-    public string Name => "内置全核满血 AVX2/FMA";
+    // Padded per-thread counters (stride 16 longs = 128 bytes) to eliminate L1 cache false sharing across cores
+    private long[] _threadBlocks = Array.Empty<long>();
+    private readonly object _scoreLock = new();
+    private long _lastTotalBlocks;
+    private long _lastSampleTicks;
+    private double _emaScore;
+
+    public string Name => "内置全核满血 AVX2/FMA 算力烤机";
     public bool IsRunning => _cts != null && !_cts.IsCancellationRequested;
     public float TargetIntensity => _intensity;
+    public double CurrentBenchScore => SampleBenchScore();
 
     public CpuStressGenerator(int? threadCount = null)
     {
@@ -32,18 +42,56 @@ public sealed class CpuStressGenerator : IStressGenerator
         var token = _cts.Token;
 
         int activeThreads = Math.Max(1, (int)Math.Round(_threadCount * _intensity));
+        _threadBlocks = new long[activeThreads * 16];
+        lock (_scoreLock)
+        {
+            _lastTotalBlocks = 0;
+            _lastSampleTicks = Stopwatch.GetTimestamp();
+            _emaScore = 0;
+        }
+
         _workers = new Thread[activeThreads];
         for (int i = 0; i < activeThreads; i++)
         {
-            int seed = i + 1;
-            var t = new Thread(() => BurnLoop(seed, token))
+            int idx = i;
+            int slot = i * 16;
+            var blocksRef = _threadBlocks;
+            var t = new Thread(() => BurnLoop(idx + 1, blocksRef, slot, token))
             {
                 IsBackground = true,
-                Priority = ThreadPriority.BelowNormal, // Keeps UI, watchdog & audio 100% responsive while saturating 100% CPU!
+                Priority = ThreadPriority.BelowNormal,
                 Name = $"AutoFanCpuBurn-{i}"
             };
             t.Start();
             _workers[i] = t;
+        }
+    }
+
+    private double SampleBenchScore()
+    {
+        if (!IsRunning || _threadBlocks.Length == 0) return 0;
+
+        lock (_scoreLock)
+        {
+            long nowTicks = Stopwatch.GetTimestamp();
+            double dtSec = (nowTicks - _lastSampleTicks) / (double)Stopwatch.Frequency;
+            if (dtSec < 0.35) return Math.Round(_emaScore, 1);
+
+            long total = 0;
+            for (int i = 0; i < _threadBlocks.Length; i += 16)
+                total += Volatile.Read(ref _threadBlocks[i]);
+
+            long delta = total - _lastTotalBlocks;
+            _lastTotalBlocks = total;
+            _lastSampleTicks = nowTicks;
+
+            if (delta > 0 && dtSec > 0)
+            {
+                // Scale blocks/sec into a clean CPU-Z-like score (~4000-14000 pts on modern 8-24T CPUs)
+                double instScore = (delta / dtSec) * 0.25;
+                _emaScore = _emaScore <= 1.0 ? instScore : (_emaScore * 0.55 + instScore * 0.45);
+            }
+            return Math.Round(_emaScore, 1);
         }
     }
 
@@ -74,11 +122,12 @@ public sealed class CpuStressGenerator : IStressGenerator
     }
 
     [MethodImpl(MethodImplOptions.NoOptimization)]
-    private static void BurnLoop(int seed, CancellationToken ct)
+    private static void BurnLoop(int seed, long[] threadBlocks, int counterSlot, CancellationToken ct)
     {
         // Per-thread 256 KB buffer fits inside L2 cache to light up L1/L2 load/store + both FMA pipes simultaneously
         var cacheBuf = new double[32768];
         for (int i = 0; i < cacheBuf.Length; i++) cacheBuf[i] = 1.0 + (i + seed) * 1e-6;
+        long localCount = 0;
 
         if (Fma.IsSupported && Avx.IsSupported)
         {
@@ -123,6 +172,9 @@ public sealed class CpuStressGenerator : IStressGenerator
                 idx = (idx + 8) & 32767;
                 cacheBuf[idx] = a0.ToScalar() + a7.ToScalar();
                 a0 = Vector256.Create(cacheBuf[(idx + 128) & 32767], 0.22, 0.33, 0.44);
+
+                localCount++;
+                Volatile.Write(ref threadBlocks[counterSlot], localCount);
             }
             GC.KeepAlive(cacheBuf[0]);
         }
@@ -138,6 +190,8 @@ public sealed class CpuStressGenerator : IStressGenerator
                     a2 = Math.FusedMultiplyAdd(a2, 1.000002, 0.999998) - 0.999998;
                     a3 = Math.FusedMultiplyAdd(a3, 0.999998, 1.000002) - 1.000002;
                 }
+                localCount++;
+                Volatile.Write(ref threadBlocks[counterSlot], localCount);
             }
             GC.KeepAlive(a0 + a1 + a2 + a3);
         }

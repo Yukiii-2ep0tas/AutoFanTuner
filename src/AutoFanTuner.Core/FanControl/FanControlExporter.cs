@@ -97,11 +97,11 @@ public sealed class FanControlExporter
             EnsureControlUpdated(controlsArray, plan, updateCurveBinding: true);
         }
 
-        // Ensure temperature sensors & fan sensors exist when generating completely out-of-the-box without an existing userConfig.json
-        if (fcNode["TemperatureSensors"] is not JsonArray tArr || tArr.Count == 0)
-        {
-            fcNode["TemperatureSensors"] = BuildMinimalTempSensors(profile);
-        }
+        // Ensure temperature sensors & fan sensors exist (including any motherboard sensors bound by v4.0 Board curves)
+        var tempSensors = fcNode["TemperatureSensors"] as JsonArray ?? new JsonArray();
+        fcNode["TemperatureSensors"] = tempSensors;
+        EnsureTempSensorsPopulated(tempSensors, profile, optimization);
+
         if (fcNode["FanSensors"] is not JsonArray fArr || fArr.Count == 0)
         {
             var fanSensors = new JsonArray();
@@ -415,27 +415,39 @@ public sealed class FanControlExporter
         }
     };
 
-    private static JsonArray BuildMinimalTempSensors(CalibrationProfile profile)
+    private static void EnsureTempSensorsPopulated(
+        JsonArray arr,
+        CalibrationProfile profile,
+        OptimizationResult optimization)
     {
-        var arr = new JsonArray();
-        if (!string.IsNullOrWhiteSpace(profile.PrimaryCpuTempFanControlId))
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in arr)
         {
+            var id = node?["Identifier"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(id)) existing.Add(id);
+        }
+
+        void AddIfMissing(string? id, string? nickName)
+        {
+            if (string.IsNullOrWhiteSpace(id) || existing.Contains(id)) return;
+            existing.Add(id);
             arr.Add(new JsonObject
             {
-                ["Identifier"] = profile.PrimaryCpuTempFanControlId,
+                ["Identifier"] = id,
                 ["IsHidden"] = false,
-                ["NickName"] = profile.PrimaryCpuTempSensorName
+                ["NickName"] = string.IsNullOrWhiteSpace(nickName) ? id : nickName
             });
         }
-        if (!string.IsNullOrWhiteSpace(profile.PrimaryGpuTempFanControlId))
+
+        AddIfMissing(profile.PrimaryCpuTempFanControlId, profile.PrimaryCpuTempSensorName);
+        AddIfMissing(profile.PrimaryGpuTempFanControlId, profile.PrimaryGpuTempSensorName);
+
+        foreach (var plan in optimization.FanPlans)
         {
-            arr.Add(new JsonObject
+            foreach (var curve in plan.Curves)
             {
-                ["Identifier"] = profile.PrimaryGpuTempFanControlId,
-                ["IsHidden"] = false,
-                ["NickName"] = profile.PrimaryGpuTempSensorName
-            });
+                AddIfMissing(curve.TempSensorFanControlId, curve.TempSensorName);
+            }
         }
-        return arr;
     }
 }

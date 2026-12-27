@@ -338,6 +338,7 @@ public sealed class HybridCpuStressGenerator : IStressGenerator
     public string Name => !string.IsNullOrEmpty(_yCruncherExe) ? "y-cruncher CLI (CPU 满载)" : _builtIn.Name;
     public bool IsRunning { get { lock (_lock) return (_proc != null && !_proc.HasExited) || _builtIn.IsRunning; } }
     public float TargetIntensity { get; private set; }
+    public double CurrentBenchScore => _builtIn.CurrentBenchScore;
 
     public HybridCpuStressGenerator(string? customPath = null, AppLogger? logger = null)
     {

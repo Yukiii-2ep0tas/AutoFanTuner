@@ -124,7 +124,6 @@ document.getElementById("btnStart").addEventListener("click", async () => {
 
     started = true;
     document.getElementById("btnStart").disabled = true;
-    document.getElementById("btnAnnoyed").disabled = false;
     setConn("连接中", "", "握手中");
 
     await connectToPc();
@@ -171,8 +170,4 @@ document.getElementById("btnStart").addEventListener("click", async () => {
   } catch {
     setConn("权限失败", "warn", "失败");
   }
-});
-
-document.getElementById("btnAnnoyed").addEventListener("click", () => {
-  sendMetricPacket({ annoyed: true });
 });

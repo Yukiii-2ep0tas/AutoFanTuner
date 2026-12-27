@@ -350,4 +350,153 @@ public class FanControlExporterAndHardwareTests
         await orch.RunStage3TransientAsync(profile, CancellationToken.None);
         Assert.Equal(3, profile.CompletedStage);
     }
+
+    [Fact]
+    public void CpuStressGenerator_ComputesLiveBenchmarkThroughputScore()
+    {
+        using var cpu = new CpuStressGenerator(2);
+        cpu.Start(0.85f);
+        Thread.Sleep(550);
+        double liveScore = cpu.CurrentBenchScore;
+        cpu.Stop();
+
+        Assert.True(liveScore > 0, $"Expected positive live CPU benchmark throughput score, got {liveScore}");
+        Assert.Equal(0, cpu.CurrentBenchScore);
+    }
+
+    [Fact]
+    public void Solver_LowImpactFan_UsesBalancedLoudnessSmoothCurveInsteadOfFlat()
+    {
+        var profile = new CalibrationProfile
+        {
+            PrimaryCpuTempFanControlId = "/amdcpu/0/temperature/10",
+            PrimaryCpuTempSensorName = "CCDs Average (Tdie)",
+            PrimaryGpuTempFanControlId = "ADLX/RX9070XT/768/temp/GPU",
+            PrimaryGpuTempSensorName = "GPU",
+            BaseCpuIdleC = 42,
+            BaseGpuIdleC = 38,
+            BaseCpuLoadBaselineC = 85,
+            BaseGpuLoadBaselineC = 64,
+            FanAcoustics = new List<FanAcousticProfile>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/5",
+                    FanControlId = "/lpc/it8689e/control/5",
+                    FanName = "[背部] Back Fan",
+                    Role = FanRole.CaseOrRadiator,
+                    Placement = FanPlacement.Rear,
+                    StartPercent = 20,
+                    StopPercent = 15,
+                    MinEffectivePercent = 20,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 0, Rpm = 0, RelativeDba = 0 },
+                        new() { CommandPercent = 20, Rpm = 600, RelativeDba = 0.4 },
+                        new() { CommandPercent = 40, Rpm = 1000, RelativeDba = 1.6 },
+                        new() { CommandPercent = 60, Rpm = 1400, RelativeDba = 3.8 },
+                        new() { CommandPercent = 80, Rpm = 1800, RelativeDba = 7.4 },
+                        new() { CommandPercent = 100, Rpm = 2100, RelativeDba = 11.0 }
+                    }
+                }
+            },
+            FanSensitivities = new List<FanThermalSensitivity>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/5",
+                    FanName = "[背部] Back Fan",
+                    CpuCoolingDegPer10Pct = 0.05,
+                    GpuCoolingDegPer10Pct = 0.08,
+                    BoardCoolingDegPer10Pct = 0.10,
+                    DominantSource = DominantHeatSource.LowImpact
+                }
+            }
+        };
+
+        var solver = new AcousticThermalSolver();
+        var quiet = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Quiet)).FanPlans.Single();
+        var balanced = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Balanced)).FanPlans.Single();
+        var perf = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Performance)).FanPlans.Single();
+
+        Assert.NotEqual(ExportedCurveType.Flat, balanced.CurveType);
+        Assert.NotEmpty(balanced.Curves);
+        Assert.True(balanced.TargetLoadPercent >= 45 && balanced.TargetLoadPercent <= 78, $"Expected balanced loudness anchor in [45,78], got {balanced.TargetLoadPercent}");
+        Assert.True(quiet.TargetLoadPercent < balanced.TargetLoadPercent);
+        Assert.True(balanced.TargetLoadPercent < perf.TargetLoadPercent);
+        Assert.DoesNotContain("·", balanced.Explanation);
+        Assert.DoesNotContain("/", balanced.Explanation);
+    }
+
+    [Fact]
+    public void SolverAndExporter_BoardDominantFan_BindsBoardSensorAndIncludesInJson()
+    {
+        var profile = new CalibrationProfile
+        {
+            PrimaryCpuTempFanControlId = "/amdcpu/0/temperature/10",
+            PrimaryCpuTempSensorName = "CCDs Average (Tdie)",
+            PrimaryGpuTempFanControlId = "ADLX/RX9070XT/768/temp/GPU",
+            PrimaryGpuTempSensorName = "GPU",
+            IdleBoardTemps = new Dictionary<string, double> { ["/lpc/it8689e/temperature/4"] = 35.0 },
+            FanAcoustics = new List<FanAcousticProfile>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/5",
+                    FanControlId = "/lpc/it8689e/control/5",
+                    FanName = "[背部] Back Fan",
+                    Role = FanRole.CaseOrRadiator,
+                    Placement = FanPlacement.Rear,
+                    StartPercent = 20,
+                    MinEffectivePercent = 20,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 20, Rpm = 600, RelativeDba = 0.3 },
+                        new() { CommandPercent = 60, Rpm = 1400, RelativeDba = 3.5 },
+                        new() { CommandPercent = 100, Rpm = 2100, RelativeDba = 10.0 }
+                    }
+                }
+            },
+            FanSensitivities = new List<FanThermalSensitivity>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/5",
+                    FanName = "[背部] Back Fan",
+                    BoardCoolingDegPer10Pct = 1.25,
+                    BestBoardSensorId = "/lpc/it8689e/temperature/4",
+                    BestBoardSensorFanControlId = "/lpc/it8689e/temperature/4",
+                    BestBoardSensorName = "Temperature #4",
+                    DominantSource = DominantHeatSource.Board
+                }
+            }
+        };
+
+        var solver = new AcousticThermalSolver();
+        var opt = solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Balanced));
+        var plan = opt.FanPlans.Single();
+
+        Assert.Equal(ExportedCurveType.Graph, plan.CurveType);
+        Assert.Equal("/lpc/it8689e/temperature/4", plan.Curves.Single().TempSensorFanControlId);
+
+        var exporter = new FanControlExporter();
+        var json = exporter.BuildFanControlJson(profile, opt, SampleV262Config);
+        var root = JsonNode.Parse(json)!;
+        var tempSensors = root["FanControl"]!["TemperatureSensors"]!.AsArray();
+        Assert.Contains(tempSensors, s => s?["Identifier"]?.GetValue<string>() == "/lpc/it8689e/temperature/4");
+    }
+
+    [Fact]
+    public async Task Stage1_AirCoolingMode_RecordsCoolingTypeAndAutoPlacesGpu()
+    {
+        using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(sim, null, cpu, gpu, fastSimulationTiming: true);
+
+        var profile = await orch.RunStage1AcousticSweepAsync(CalibrationSpeedMode.Fast, null, CancellationToken.None, coolingType: "air");
+        Assert.Equal("air", profile.CoolingType);
+        Assert.Equal(FanPlacement.Gpu, profile.FanAcoustics.Single(f => f.Role == FanRole.GpuFan).Placement);
+    }
 }

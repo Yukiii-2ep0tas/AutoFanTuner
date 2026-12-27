@@ -1,4 +1,4 @@
-// Ultra-lightweight High-DPI Canvas charts (zero external charting library bloat)
+// High-DPI Canvas Charts: Multi-Series Telemetry (Temp, RPM, Power, Noise) & Clean Fan Curve (Zero Resonance Bands)
 
 class LiveTelemetryChart {
   constructor(canvas) {
@@ -13,8 +13,14 @@ class LiveTelemetryChart {
     this.draw();
   }
 
-  push(cpuC, gpuC, deltaDba) {
-    this.points.push({ cpuC: cpuC || 0, gpuC: gpuC || 0, deltaDba: deltaDba || 0 });
+  push(cpuC, gpuC, deltaDba, activeRpm = 0, totalPowerW = 0) {
+    this.points.push({
+      cpuC: Number(cpuC || 0),
+      gpuC: Number(gpuC || 0),
+      deltaDba: Number(deltaDba || 0),
+      rpm: Number(activeRpm || 0),
+      powerW: Number(totalPowerW || 0)
+    });
     if (this.points.length > this.maxPoints) this.points.shift();
     this.draw();
   }
@@ -22,20 +28,20 @@ class LiveTelemetryChart {
   draw() {
     const dpr = window.devicePixelRatio || 1;
     const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(300, rect.width || 800);
-    const h = 210;
+    const w = Math.max(300, rect.width || 620);
+    const h = Math.max(175, Math.min(260, (rect.height || 215)));
     this.canvas.width = w * dpr;
     this.canvas.height = h * dpr;
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pad = { l: 42, r: 44, t: 22, b: 24 };
+    const pad = { l: 42, r: 44, t: 14, b: 22 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Grid (20°C..100°C left axis, 0..25 dBA right axis)
+    // Grid: Left axis = Temperature (20..100°C), Right axis = ΔdBA (0..24 dBA)
     ctx.strokeStyle = "rgba(148,163,184,0.12)";
     ctx.lineWidth = 1;
     ctx.font = "11px Segoe UI, sans-serif";
@@ -56,28 +62,12 @@ class LiveTelemetryChart {
       ctx.fillText(`+${dbVal}dB`, w - pad.r + 6, y + 4);
     }
 
-    // Legend
-    const legend = [
-      { label: "CPU 温度", color: "#38bdf8" },
-      { label: "GPU 温度", color: "#fbbf24" },
-      { label: "相对增噪 ΔdBA", color: "#34d399" }
-    ];
-    let lx = pad.l;
-    legend.forEach(item => {
-      ctx.fillStyle = item.color;
-      ctx.fillRect(lx, 6, 10, 4);
-      ctx.fillStyle = "#cbd5e1";
-      ctx.textAlign = "left";
-      ctx.fillText(item.label, lx + 14, 11);
-      lx += 98;
-    });
-
     if (this.points.length < 2) return;
 
-    const plotLine = (selector, minV, maxV, color, dashed = false) => {
+    const plotLine = (selector, minV, maxV, color, dashed = false, width = 2) => {
       ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = width;
       if (dashed) ctx.setLineDash([5, 4]);
       ctx.beginPath();
       this.points.forEach((pt, idx) => {
@@ -91,9 +81,12 @@ class LiveTelemetryChart {
       ctx.restore();
     };
 
-    plotLine(p => p.cpuC, 20, 100, "#38bdf8");
-    plotLine(p => p.gpuC, 20, 100, "#fbbf24");
-    plotLine(p => p.deltaDba, 0, 24, "#34d399", true);
+    // Normalized scales: Temp [20..100°C], RPM [0..3400], Total Power [0..520W], Noise [0..24 dBA]
+    plotLine(p => p.powerW, 0, 520, "#fb7185", false, 1.6);
+    plotLine(p => p.rpm, 0, 3400, "#a78bfa", true, 1.6);
+    plotLine(p => p.cpuC, 20, 100, "#38bdf8", false, 2.2);
+    plotLine(p => p.gpuC, 20, 100, "#fbbf24", false, 2.2);
+    plotLine(p => p.deltaDba, 0, 24, "#34d399", true, 2.0);
   }
 }
 
@@ -125,7 +118,6 @@ class FanCurveChart {
 
     ctx.clearRect(0, 0, w, h);
 
-    // Grid
     ctx.strokeStyle = "rgba(148,163,184,0.12)";
     ctx.lineWidth = 1;
     ctx.font = "11px Segoe UI, sans-serif";
@@ -152,18 +144,6 @@ class FanCurveChart {
 
     if (!plan) return;
 
-    // Highlight detected Resonance Avoid Bands in soft rose
-    (plan.avoidBands || []).forEach(band => {
-      const yTop = yOf(band.endPercent);
-      const yBot = yOf(band.startPercent);
-      ctx.fillStyle = "rgba(251, 113, 133, 0.16)";
-      ctx.fillRect(pad.l, yTop, pw, Math.max(3, yBot - yTop));
-      ctx.fillStyle = "#fda4af";
-      ctx.textAlign = "right";
-      ctx.fillText(`共振避让 ${Math.round(band.startPercent)}-${Math.round(band.endPercent)}% (${Math.round(band.peakHz)}Hz)`, w - pad.r - 6, yTop + 12);
-    });
-
-    // Flat / Locked Pump curve
     if (plan.curveType === "Flat" || !plan.curves || plan.curves.length === 0) {
       const y = yOf(plan.flatPercent ?? 100);
       ctx.strokeStyle = plan.isLockedPump ? "#fbbf24" : "#38bdf8";
@@ -174,7 +154,7 @@ class FanCurveChart {
       ctx.stroke();
       ctx.fillStyle = "#f8fafc";
       ctx.textAlign = "left";
-      ctx.fillText(`恒定转速: ${Math.round(plan.flatPercent ?? 100)}%`, pad.l + 10, Math.max(pad.t + 14, y - 8));
+      ctx.fillText(`恒定转速 ${Math.round(plan.flatPercent ?? 100)}%`, pad.l + 10, Math.max(pad.t + 14, y - 8));
       return;
     }
 
@@ -184,7 +164,6 @@ class FanCurveChart {
       const pts = [...(curve.points || [])].sort((a, b) => a.tempC - b.tempC);
       if (pts.length === 0) return;
 
-      // Area fill under primary curve
       if (idx === 0) {
         const grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
         grad.addColorStop(0, "rgba(56, 189, 248, 0.24)");
@@ -200,7 +179,6 @@ class FanCurveChart {
         ctx.fill();
       }
 
-      // Curve line
       ctx.strokeStyle = color;
       ctx.lineWidth = 2.5;
       ctx.beginPath();
@@ -209,7 +187,6 @@ class FanCurveChart {
       ctx.lineTo(xOf(maxT), yOf(pts[pts.length - 1].percent));
       ctx.stroke();
 
-      // Control points + labels
       pts.forEach(p => {
         const cx = xOf(p.tempC), cy = yOf(p.percent);
         ctx.fillStyle = "#0b1120";
@@ -225,7 +202,6 @@ class FanCurveChart {
         ctx.fillText(`${Math.round(p.percent)}%`, cx, Math.max(pad.t + 12, cy - 9));
       });
 
-      // Legend badge
       ctx.fillStyle = color;
       ctx.fillRect(pad.l + idx * 170, 7, 10, 4);
       ctx.fillStyle = "#cbd5e1";

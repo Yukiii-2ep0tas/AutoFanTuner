@@ -3,9 +3,9 @@ using AutoFanTuner.Core.Models;
 namespace AutoFanTuner.Core.Optimization;
 
 /// <summary>
-/// White-box MIMO Acoustic-Thermal-Frequency Joint Optimizer.
+/// White-box MIMO Acoustic-Thermal-Throughput Joint Optimizer (v4.0).
 /// Given a saved CalibrationProfile and user preferences (Quiet/Balanced/Performance or custom sliders),
-/// solves optimal per-fan curves, Mix bindings, Hysteresis/ResponseTime, and Resonance Avoid steps in <10ms.
+/// solves optimal per-fan curves, Mix/Board bindings, and Hysteresis/ResponseTime in <10ms.
 /// </summary>
 public sealed class AcousticThermalSolver
 {
@@ -23,10 +23,10 @@ public sealed class AcousticThermalSolver
         var unlocked = profile.FanAcoustics.Where(f => !f.IsLocked).ToList();
         var sensMap = profile.FanSensitivities.ToDictionary(s => s.FanId, StringComparer.OrdinalIgnoreCase);
 
-        // 1. Solve optimal full-load fan speed vector using marginal cooling-per-dB greedy coordinate ascent!
+        // 1. Solve optimal full-load fan speed vector using marginal cooling-per-dB greedy coordinate ascent
         var loadSpeeds = OptimizeLoadVector(profile, unlocked, sensMap, maxTotalDeltaDba, targetCpuLoadTemp, targetGpuLoadTemp, perfTol);
 
-        // 2. Solve quiet idle speeds (respecting hardware Start/Stop & user annoyance marks)
+        // 2. Solve quiet idle speeds (respecting hardware Start/Stop characteristics)
         var idleSpeeds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var fan in unlocked)
         {
@@ -34,17 +34,16 @@ public sealed class AcousticThermalSolver
                 ? 0.0
                 : Math.Max(fan.MinEffectivePercent, fan.Role == FanRole.GpuFan ? 25.0 : 20.0);
 
-            // Don't start louder than +1.5 dBA at idle
             while (idlePct > 0 && fan.InterpolateDeltaDba(idlePct) > 1.5 + noiseTol * 1.5)
             {
                 idlePct = Math.Max(0, idlePct - 5);
                 if (idlePct < fan.StartPercent && fan.ZeroRpmCapable) { idlePct = 0; break; }
                 if (idlePct <= fan.MinEffectivePercent) break;
             }
-            idleSpeeds[fan.FanId] = AvoidResonance(idlePct, fan.ResonanceBands, pushHigher: false);
+            idleSpeeds[fan.FanId] = Math.Round(idlePct, 1);
         }
 
-        // 3. Build individual FanOptimizationPlans (Graph / Mix / Flat) with Avoid-Zone steps and Dynamic Hysteresis
+        // 3. Build individual FanOptimizationPlans (Graph / Mix / Board) with Dynamic Hysteresis
         var plans = new List<FanOptimizationPlan>();
         string presetTag = prefs.Preset.ToString();
 
@@ -64,7 +63,8 @@ public sealed class AcousticThermalSolver
                     FlatPercent = 100,
                     TargetIdlePercent = 100,
                     TargetLoadPercent = 100,
-                    Explanation = "已锁定为水泵保护通道，保留原恒定转速配置以确保冷液循环与轴承寿命。"
+                    AvoidBands = new List<ResonanceBand>(),
+                    Explanation = "已锁定为水泵保护通道，恒定满速运行以保障冷液循环与轴承寿命。"
                 });
                 continue;
             }
@@ -77,7 +77,7 @@ public sealed class AcousticThermalSolver
 
             // Dynamic hysteresis & response time tuned by preset + Stage 3 measured transient profile
             var dyn = profile.DynamicProfile;
-            double quietBonus = (1.0 - noiseTol);
+            double quietBonus = 1.0 - noiseTol;
             int cpuRespUp = Math.Clamp((int)Math.Round(dyn.RecommendedCpuResponseUpSec + quietBonus * 2.0), 1, 8);
             int cpuRespDown = Math.Clamp(cpuRespUp + 1, 2, 10);
             double cpuHyst = Math.Round(Math.Clamp(dyn.RecommendedCpuHysteresisC + quietBonus * 1.2, 1.5, 6.0), 1);
@@ -93,9 +93,29 @@ public sealed class AcousticThermalSolver
 
             string safeFanName = SanitizeCurveName(fan.FanName);
 
-            if (dom == DominantHeatSource.LowImpact)
+            // Req #10: Motherboard / VRM / Case heat-zone controlled fan
+            if (dom == DominantHeatSource.Board && !string.IsNullOrEmpty(sens?.BestBoardSensorFanControlId))
             {
-                double flatPct = Math.Round(AvoidResonance(Math.Max(idlePct, Math.Min(loadPct, 35)), fan.ResonanceBands, pushHigher: false));
+                double boardAnchor = ComputeBalancedLoudnessTarget(fan, prefs, noiseTol, idlePct);
+                double boardLoadPct = Math.Round(Math.Max(loadPct, boardAnchor), 1);
+                double boardPanicPct = Math.Min(100, Math.Max(boardLoadPct + 15, 85));
+                loadSpeeds[fan.FanId] = boardLoadPct;
+
+                double boardIdleT = (!string.IsNullOrEmpty(sens.BestBoardSensorId) &&
+                                     profile.IdleBoardTemps.TryGetValue(sens.BestBoardSensorId, out var bi))
+                    ? bi + ambShift
+                    : 36.0 + ambShift;
+                double boardLoadT = Math.Clamp(boardIdleT + 13.0 - perfTol * 3.5, boardIdleT + 8.0, 70.0);
+                double boardPanicT = Math.Clamp(boardLoadT + 11.0, boardLoadT + 6.0, 84.0);
+
+                var boardCurve = BuildSmoothGraphCurve(
+                    $"AutoFan_{presetTag}_{safeFanName}_Board",
+                    sens.BestBoardSensorFanControlId,
+                    sens.BestBoardSensorName ?? "主板热区",
+                    boardIdleT, boardLoadT, boardPanicT,
+                    idlePct, boardLoadPct, boardPanicPct,
+                    fan, cpuRespUp, cpuRespDown, cpuHyst);
+
                 plans.Add(new FanOptimizationPlan
                 {
                     FanId = fan.FanId,
@@ -103,17 +123,111 @@ public sealed class AcousticThermalSolver
                     FanName = fan.FanName,
                     Role = fan.Role,
                     ForceApply = fan.ForceApply,
-                    CurveType = ExportedCurveType.Flat,
-                    PrimaryCurveName = $"AutoFan_{presetTag}_{safeFanName}",
-                    FlatPercent = flatPct,
-                    TargetIdlePercent = flatPct,
-                    TargetLoadPercent = flatPct,
+                    CurveType = ExportedCurveType.Graph,
+                    PrimaryCurveName = boardCurve.CurveName,
+                    Curves = new List<FittedCurveSpec> { boardCurve },
+                    TargetIdlePercent = idlePct,
+                    TargetLoadPercent = boardLoadPct,
                     StartPercent = fan.StartPercent,
                     StopPercent = fan.StopPercent,
-                    AvoidBands = fan.ResonanceBands,
+                    AvoidBands = new List<ResonanceBand>(),
                     CalibrationPairs = calPairs,
-                    Explanation = $"实测该风扇对 CPU/GPU 降温贡献极微（<0.25°C/10%），拉高纯属白增噪音；已锁定在静音低速 {flatPct:F0}% 维持基础换气。"
+                    Explanation = BuildExplanation(fan, sens, dom, idlePct, boardLoadPct, cpuRespUp, cpuHyst)
                 });
+                continue;
+            }
+
+            // Req #11: Never output a dumb 25% flat curve for low-impact fans — anchor to Balanced comfort loudness!
+            if (dom == DominantHeatSource.LowImpact)
+            {
+                double fallbackLoadPct = ComputeBalancedLoudnessTarget(fan, prefs, noiseTol, idlePct);
+                double fallbackPanicPct = Math.Min(100, Math.Max(fallbackLoadPct + 14, 85));
+                loadSpeeds[fan.FanId] = fallbackLoadPct;
+
+                bool preferCpu = fan.Placement == FanPlacement.Top;
+                bool preferGpu = fan.Placement == FanPlacement.Gpu;
+                bool hasBoth = !string.IsNullOrEmpty(profile.PrimaryCpuTempFanControlId) &&
+                               !string.IsNullOrEmpty(profile.PrimaryGpuTempFanControlId);
+
+                if (!preferCpu && !preferGpu && hasBoth)
+                {
+                    var cpuSub = BuildSmoothGraphCurve(
+                        $"AutoFan_{presetTag}_{safeFanName}_CPU",
+                        profile.PrimaryCpuTempFanControlId,
+                        profile.PrimaryCpuTempSensorName,
+                        profile.BaseCpuIdleC + ambShift,
+                        targetCpuLoadTemp,
+                        92.0,
+                        idlePct, fallbackLoadPct, fallbackPanicPct,
+                        fan, cpuRespUp, cpuRespDown, cpuHyst);
+
+                    var gpuSub = BuildSmoothGraphCurve(
+                        $"AutoFan_{presetTag}_{safeFanName}_GPU",
+                        profile.PrimaryGpuTempFanControlId,
+                        profile.PrimaryGpuTempSensorName,
+                        profile.BaseGpuIdleC + ambShift,
+                        targetGpuLoadTemp,
+                        87.0,
+                        idlePct, fallbackLoadPct, fallbackPanicPct,
+                        fan, gpuRespUp, gpuRespDown, gpuHyst);
+
+                    plans.Add(new FanOptimizationPlan
+                    {
+                        FanId = fan.FanId,
+                        FanControlId = fan.FanControlId,
+                        FanName = fan.FanName,
+                        Role = fan.Role,
+                        ForceApply = fan.ForceApply,
+                        CurveType = ExportedCurveType.Mix,
+                        PrimaryCurveName = $"AutoFan_{presetTag}_{safeFanName}_Mix",
+                        Curves = new List<FittedCurveSpec> { cpuSub, gpuSub },
+                        MixFunction = 0,
+                        TargetIdlePercent = idlePct,
+                        TargetLoadPercent = fallbackLoadPct,
+                        StartPercent = fan.StartPercent,
+                        StopPercent = fan.StopPercent,
+                        AvoidBands = new List<ResonanceBand>(),
+                        CalibrationPairs = calPairs,
+                        Explanation = $"实测热降幅度偏小，已按均衡舒适响度锚定满载转速 {fallbackLoadPct:F0}%，生成 CPU 与 GPU 混合渐进曲线维持风道换气，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {cpuHyst:F1}°C，延时 {cpuRespUp}s。"
+                    });
+                }
+                else
+                {
+                    bool useGpu = preferGpu && !string.IsNullOrEmpty(profile.PrimaryGpuTempFanControlId);
+                    string tId = useGpu ? profile.PrimaryGpuTempFanControlId : profile.PrimaryCpuTempFanControlId;
+                    string tName = useGpu ? profile.PrimaryGpuTempSensorName : profile.PrimaryCpuTempSensorName;
+                    double iT = (useGpu ? profile.BaseGpuIdleC : profile.BaseCpuIdleC) + ambShift;
+                    double lT = useGpu ? targetGpuLoadTemp : targetCpuLoadTemp;
+                    double pT = useGpu ? 88.0 : 92.0;
+                    int rUp = useGpu ? gpuRespUp : cpuRespUp;
+                    int rDn = useGpu ? gpuRespDown : cpuRespDown;
+                    double hy = useGpu ? gpuHyst : cpuHyst;
+
+                    var curve = BuildSmoothGraphCurve(
+                        $"AutoFan_{presetTag}_{safeFanName}",
+                        tId, tName, iT, lT, pT,
+                        idlePct, fallbackLoadPct, fallbackPanicPct,
+                        fan, rUp, rDn, hy);
+
+                    plans.Add(new FanOptimizationPlan
+                    {
+                        FanId = fan.FanId,
+                        FanControlId = fan.FanControlId,
+                        FanName = fan.FanName,
+                        Role = fan.Role,
+                        ForceApply = fan.ForceApply,
+                        CurveType = ExportedCurveType.Graph,
+                        PrimaryCurveName = curve.CurveName,
+                        Curves = new List<FittedCurveSpec> { curve },
+                        TargetIdlePercent = idlePct,
+                        TargetLoadPercent = fallbackLoadPct,
+                        StartPercent = fan.StartPercent,
+                        StopPercent = fan.StopPercent,
+                        AvoidBands = new List<ResonanceBand>(),
+                        CalibrationPairs = calPairs,
+                        Explanation = $"实测热降幅度偏小，已按均衡舒适响度锚定满载转速 {fallbackLoadPct:F0}%，绑定 {tName} 生成平滑渐进曲线，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {hy:F1}°C，延时 {rUp}s。"
+                    });
+                }
                 continue;
             }
 
@@ -156,7 +270,7 @@ public sealed class AcousticThermalSolver
                     TargetLoadPercent = loadPct,
                     StartPercent = fan.StartPercent,
                     StopPercent = fan.StopPercent,
-                    AvoidBands = fan.ResonanceBands,
+                    AvoidBands = new List<ResonanceBand>(),
                     CalibrationPairs = calPairs,
                     Explanation = BuildExplanation(fan, sens, dom, idlePct, loadPct, cpuRespUp, cpuHyst)
                 });
@@ -194,7 +308,7 @@ public sealed class AcousticThermalSolver
                     TargetLoadPercent = loadPct,
                     StartPercent = fan.StartPercent,
                     StopPercent = fan.StopPercent,
-                    AvoidBands = fan.ResonanceBands,
+                    AvoidBands = new List<ResonanceBand>(),
                     CalibrationPairs = calPairs,
                     Explanation = BuildExplanation(fan, sens, dom, idlePct, loadPct, rUp, hyst)
                 });
@@ -206,10 +320,10 @@ public sealed class AcousticThermalSolver
 
         string summary = prefs.Preset switch
         {
-            PresetMode.Quiet => $"安静模式：把满载总增噪压在约 +{estDba:F1} dBA，允许核心偏高但安全运行，日常基本听不见风扇变化。",
-            PresetMode.Balanced => $"均衡甜点模式：在噪音 (+{estDba:F1} dBA) 与性能留存 (CPU {estCpuRet:F0}% / GPU {estGpuRet:F0}%) 之间找到最佳拐点。",
-            PresetMode.Performance => $"性能满血模式：优先保住 Boost 频率 (CPU {estCpuRet:F0}% / GPU {estGpuRet:F0}%)，同时克制低效风扇不盲目全速干吼。",
-            _ => $"自定义方案：预计满载 CPU {estCpuT:F0}°C / GPU {estGpuT:F0}°C，相对环境底噪 +{estDba:F1} dBA。"
+            PresetMode.Quiet => $"安静模式：将满载增噪控制在约 +{estDba:F1} dBA，核心温度略高但在安全区间内，日常几乎无感知。",
+            PresetMode.Balanced => $"均衡模式：在增噪 +{estDba:F1} dBA 与性能留存（CPU {estCpuRet:F0}%，GPU {estGpuRet:F0}%）之间取得最优甜点。",
+            PresetMode.Performance => $"性能模式：优先保障 Boost 性能留存（CPU {estCpuRet:F0}%，GPU {estGpuRet:F0}%），同时克制低效通道盲目满转。",
+            _ => $"自定义方案：预计满载 CPU {estCpuT:F0}°C，GPU {estGpuT:F0}°C，相对环境底噪 +{estDba:F1} dBA。"
         };
 
         return new OptimizationResult
@@ -226,8 +340,45 @@ public sealed class AcousticThermalSolver
     }
 
     /// <summary>
+    /// Finds a comfortable Balanced-preset loudness anchor PWM% (where fan adds ~4.0 dBA above ambient)
+    /// and scales it smoothly for Quiet / Balanced / Performance / Custom presets.
+    /// </summary>
+    private static double ComputeBalancedLoudnessTarget(
+        FanAcousticProfile fan,
+        OptimizationPreferences prefs,
+        double noiseTol,
+        double idlePct)
+    {
+        double balancedAnchor = 55.0;
+        if (fan.Points.Count >= 3 && fan.Points.Max(p => p.RelativeDba) >= 1.5)
+        {
+            double targetDelta = 4.0;
+            double bestPct = 45.0;
+            for (double p = 35.0; p <= 82.0; p += 2.0)
+            {
+                if (fan.InterpolateDeltaDba(p) <= targetDelta)
+                    bestPct = p;
+                else
+                    break;
+            }
+            balancedAnchor = Math.Clamp(bestPct, 45.0, 78.0);
+        }
+
+        double scale = prefs.Preset switch
+        {
+            PresetMode.Quiet => 0.74,
+            PresetMode.Balanced => 1.00,
+            PresetMode.Performance => 1.18,
+            _ => 0.70 + noiseTol * 0.56
+        };
+
+        double minLoad = Math.Max(idlePct + 14.0, 36.0);
+        return Math.Round(Math.Clamp(balancedAnchor * scale, minLoad, 90.0), 1);
+    }
+
+    /// <summary>
     /// Greedy marginal cooling-per-dB optimizer over incoherent acoustic power sum:
-    /// repeatedly nudges whichever fan delivers the best thermal relief per unit of added total sound pressure.
+    /// repeatedly nudges whichever fan delivers the best thermal relief (CPU + GPU + Motherboard heat zones) per unit of added sound pressure.
     /// </summary>
     private static Dictionary<string, double> OptimizeLoadVector(
         CalibrationProfile profile,
@@ -241,7 +392,16 @@ public sealed class AcousticThermalSolver
         var speeds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var f in unlocked)
         {
+            sensMap.TryGetValue(f.FanId, out var s);
             double startFloor = Math.Max(f.MinEffectivePercent, f.Role == FanRole.GpuFan ? 30.0 : 25.0);
+
+            // If low-speed CPU probe detected real benchmark throughput decay, prevent CPU-coupled fans from starving coolant flow
+            if (s?.LowSpeedScoreDeclining == true)
+            {
+                double decayFloor = perfTol >= 0.5 ? 44.0 : 35.0;
+                startFloor = Math.Max(startFloor, decayFloor);
+            }
+
             speeds[f.FanId] = startFloor;
         }
 
@@ -252,7 +412,6 @@ public sealed class AcousticThermalSolver
             double cpuDeficit = Math.Max(0, curCpu - targetCpuTemp);
             double gpuDeficit = Math.Max(0, curGpu - targetGpuTemp);
 
-            // Stop when both thermal targets are satisfied OR we hit the noise ceiling (unless high-perf override)
             if (cpuDeficit <= 0.3 && gpuDeficit <= 0.3) break;
             if (curDba >= maxTotalDeltaDba && perfTol < 0.85) break;
             if (curDba >= maxTotalDeltaDba + 3.5) break;
@@ -263,18 +422,17 @@ public sealed class AcousticThermalSolver
             foreach (var f in unlocked)
             {
                 double curU = speeds[f.FanId];
-                double maxAllowed = f.UserAnnoyancePercent.HasValue && perfTol < 0.7
-                    ? Math.Min(100, f.UserAnnoyancePercent.Value + 10)
-                    : 100.0;
-                if (curU + step > maxAllowed) continue;
+                if (curU + step > 100.0) continue;
 
                 sensMap.TryGetValue(f.FanId, out var s);
                 double cpuGain = Math.Max(0, s?.CpuCoolingDegPer10Pct ?? 0) * (step / 10.0);
                 double gpuGain = Math.Max(0, s?.GpuCoolingDegPer10Pct ?? 0) * (step / 10.0);
+                double boardGain = Math.Max(0, s?.BoardCoolingDegPer10Pct ?? 0) * (step / 10.0);
 
-                // Weighted thermal benefit based on what is actually hotter than target right now
+                // Weighted thermal benefit combining CPU + GPU + real Motherboard VRM/case heat zones
                 double weightedCooling = cpuGain * (cpuDeficit > 0 ? 1.0 + cpuDeficit * 0.25 : 0.08)
-                                       + gpuGain * (gpuDeficit > 0 ? 1.0 + gpuDeficit * 0.25 : 0.08);
+                                       + gpuGain * (gpuDeficit > 0 ? 1.0 + gpuDeficit * 0.25 : 0.08)
+                                       + boardGain * 0.48;
                 if (weightedCooling <= 0.01) continue;
 
                 double trialU = curU + step;
@@ -283,11 +441,7 @@ public sealed class AcousticThermalSolver
                 speeds[f.FanId] = curU;
 
                 double addedDba = Math.Max(0.08, nextDba - curDba);
-                // Penalize stepping directly into a known resonance band
-                bool inResonance = f.ResonanceBands.Any(b => trialU >= b.StartPercent && trialU <= b.EndPercent);
-                double resonancePenalty = inResonance ? 0.65 : 1.0;
-
-                double score = (weightedCooling / addedDba) * resonancePenalty;
+                double score = weightedCooling / addedDba;
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -299,10 +453,9 @@ public sealed class AcousticThermalSolver
             speeds[bestFanId] += step;
         }
 
-        // Snap final load points cleanly outside resonance bands
         foreach (var f in unlocked)
         {
-            speeds[f.FanId] = Math.Round(AvoidResonance(speeds[f.FanId], f.ResonanceBands, pushHigher: perfTol > 0.5), 1);
+            speeds[f.FanId] = Math.Round(speeds[f.FanId], 1);
         }
 
         return speeds;
@@ -310,8 +463,7 @@ public sealed class AcousticThermalSolver
 
     public static double PredictTotalDeltaDba(CalibrationProfile profile, IReadOnlyDictionary<string, double> speeds)
     {
-        // Convert each fan's ΔdBA above ambient into acoustic power ratio P_i / P_ambient = 10^(Δ/10) - 1
-        double totalPowerRatio = 1.0; // ambient = 1.0
+        double totalPowerRatio = 1.0;
         foreach (var fan in profile.FanAcoustics)
         {
             if (fan.IsLocked) continue;
@@ -328,7 +480,6 @@ public sealed class AcousticThermalSolver
     {
         var sensMap = profile.FanSensitivities.ToDictionary(s => s.FanId, StringComparer.OrdinalIgnoreCase);
 
-        // Baseline in Stage 2 was measured at 45% across all unlocked fans
         double cpuDelta = 0;
         double gpuDelta = 0;
         foreach (var (fanId, u) in speeds)
@@ -394,11 +545,15 @@ public sealed class AcousticThermalSolver
         int respDown,
         double hyst)
     {
-        double t0 = Math.Clamp(idleTemp - 3, 25, 48);
-        double t1 = Math.Clamp(idleTemp + 8, t0 + 6, 60);
-        double t2 = Math.Clamp((t1 + loadTemp) * 0.5, t1 + 5, loadTemp - 4);
-        double t3 = Math.Clamp(loadTemp, t2 + 5, panicTemp - 5);
-        double t4 = Math.Clamp(panicTemp, t3 + 4, 98);
+        double t0 = Math.Clamp(idleTemp - 3.0, 20.0, 55.0);
+        double t3 = Math.Max(t0 + 9.0, Math.Clamp(loadTemp, 35.0, 92.0));
+        double t4 = Math.Max(t3 + 4.0, Math.Clamp(panicTemp, 45.0, 98.0));
+        double span = t3 - t0;
+        double t1 = Math.Round(t0 + span * 0.30, 1);
+        double t2 = Math.Round(t0 + span * 0.65, 1);
+        t0 = Math.Round(t0, 1);
+        t3 = Math.Round(t3, 1);
+        t4 = Math.Round(t4, 1);
 
         double p0 = idlePct;
         double p1 = Math.Max(idlePct, idlePct + (loadPct - idlePct) * 0.18);
@@ -406,23 +561,18 @@ public sealed class AcousticThermalSolver
         double p3 = loadPct;
         double p4 = Math.Max(loadPct, panicPct);
 
-        // Enforce hardware Start% dead-zone cleanly if spinning up from Zero-RPM
         if (fan.ZeroRpmCapable && p0 == 0 && p1 > 0 && p1 < fan.StartPercent)
             p1 = fan.StartPercent;
 
-        var rawPts = new List<CurvePoint>
+        var finalPts = new List<CurvePoint>
         {
-            new(t0, AvoidResonance(p0, fan.ResonanceBands, false)),
-            new(t1, AvoidResonance(p1, fan.ResonanceBands, false)),
-            new(t2, AvoidResonance(p2, fan.ResonanceBands, true)),
-            new(t3, AvoidResonance(p3, fan.ResonanceBands, true)),
-            new(t4, p4)
+            new(t0, Math.Round(p0, 1)),
+            new(t1, Math.Round(p1, 1)),
+            new(t2, Math.Round(p2, 1)),
+            new(t3, Math.Round(p3, 1)),
+            new(t4, Math.Round(p4, 1))
         };
 
-        // Inject crisp jump-step pairs across any resonance band that the monotonic curve crosses!
-        var finalPts = InjectResonanceAvoidSteps(rawPts, fan.ResonanceBands);
-
-        // Ensure strict monotonic non-decreasing temperature and speed
         for (int i = 1; i < finalPts.Count; i++)
         {
             if (finalPts[i].TempC <= finalPts[i - 1].TempC)
@@ -447,51 +597,6 @@ public sealed class AcousticThermalSolver
         };
     }
 
-    private static List<CurvePoint> InjectResonanceAvoidSteps(List<CurvePoint> pts, List<ResonanceBand> bands)
-    {
-        if (bands.Count == 0) return pts;
-
-        var result = new List<CurvePoint> { pts[0] };
-        for (int i = 0; i < pts.Count - 1; i++)
-        {
-            var a = pts[i];
-            var b = pts[i + 1];
-
-            foreach (var band in bands.OrderBy(x => x.StartPercent))
-            {
-                if (a.Percent < band.StartPercent && b.Percent > band.EndPercent)
-                {
-                    double midPct = (band.StartPercent + band.EndPercent) / 2.0;
-                    double frac = (midPct - a.Percent) / Math.Max(0.1, b.Percent - a.Percent);
-                    double crossT = a.TempC + frac * (b.TempC - a.TempC);
-
-                    // Create a crisp 0.4°C step jump cleanly over [StartPercent..EndPercent]
-                    if (crossT - 0.3 > result[^1].TempC && crossT + 0.3 < b.TempC)
-                    {
-                        result.Add(new CurvePoint(crossT - 0.2, Math.Max(0, band.StartPercent - 1)));
-                        result.Add(new CurvePoint(crossT + 0.2, Math.Min(100, band.EndPercent + 1)));
-                    }
-                }
-            }
-
-            result.Add(b);
-        }
-
-        return result;
-    }
-
-    private static double AvoidResonance(double pct, List<ResonanceBand> bands, bool pushHigher)
-    {
-        foreach (var b in bands)
-        {
-            if (pct >= b.StartPercent && pct <= b.EndPercent)
-            {
-                return pushHigher ? Math.Min(100, b.EndPercent + 1.5) : Math.Max(0, b.StartPercent - 1.5);
-            }
-        }
-        return pct;
-    }
-
     private static string BuildExplanation(
         FanAcousticProfile fan,
         FanThermalSensitivity? sens,
@@ -504,19 +609,16 @@ public sealed class AcousticThermalSolver
         var parts = new List<string>();
         parts.Add(dom switch
         {
-            DominantHeatSource.Cpu => $"实测主要为 CPU 降温（每 +10% 约降 {sens?.CpuCoolingDegPer10Pct:F1}°C），自动绑定 CPU 温度曲线",
-            DominantHeatSource.Gpu => $"实测主要为 GPU 降温（每 +10% 约降 {sens?.GpuCoolingDegPer10Pct:F1}°C），自动绑定 GPU 温度曲线",
-            DominantHeatSource.Mixed => $"实测同时帮助 CPU（{sens?.CpuCoolingDegPer10Pct:F1}°C/10%）与 GPU（{sens?.GpuCoolingDegPer10Pct:F1}°C/10%）降温，自动生成 CPU+GPU 混合 Max 曲线",
+            DominantHeatSource.Cpu => sens != null && sens.BenchGainPctPer10Pct >= 0.2
+                ? $"实测显著提升 CPU 散热与持续算力（每提速 10% 等效降 {sens.CpuCoolingDegPer10Pct:F1}°C，基准分 +{sens.BenchGainPctPer10Pct:F1}%），自动绑定 CPU 温度曲线"
+                : $"实测主要为 CPU 降温（每提速 10% 约降 {sens?.CpuCoolingDegPer10Pct:F1}°C），自动绑定 CPU 温度曲线",
+            DominantHeatSource.Gpu => $"实测主要为 GPU 降温（每提速 10% 约降 {sens?.GpuCoolingDegPer10Pct:F1}°C），自动绑定 GPU 温度曲线",
+            DominantHeatSource.Board => $"实测对主板热区（{sens?.BestBoardSensorName ?? "主板传感器"}）降温有效（每提速 10% 约降 {sens?.BoardCoolingDegPer10Pct:F1}°C），自动绑定该主板温点曲线",
+            DominantHeatSource.Mixed => $"实测同时辅助 CPU（每提速 10% 降 {sens?.CpuCoolingDegPer10Pct:F1}°C）与 GPU（降 {sens?.GpuCoolingDegPer10Pct:F1}°C）散热，自动生成双源混合 Max 曲线",
             _ => "已按综合热响应自动绑定主温控曲线"
         });
 
-        parts.Add($"待机 {idlePct:F0}% → 满载 {loadPct:F0}%，滞回 {hyst:F1}°C / 延时 {respUp}s 防拉风箱");
-
-        if (fan.ResonanceBands.Count > 0)
-        {
-            var bandStr = string.Join("、", fan.ResonanceBands.Select(b => $"{b.StartPercent:F0}%–{b.EndPercent:F0}%({b.PeakHz:F0}Hz)"));
-            parts.Add($"已自动跃过共振异响区 {bandStr}");
-        }
+        parts.Add($"待机 {idlePct:F0}% 至 满载 {loadPct:F0}%，滞回 {hyst:F1}°C，延时 {respUp}s 防拉风箱");
 
         return string.Join("；", parts) + "。";
     }

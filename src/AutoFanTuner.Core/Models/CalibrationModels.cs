@@ -15,6 +15,7 @@ public enum DominantHeatSource
     Cpu,
     Gpu,
     Mixed,
+    Board,
     LowImpact
 }
 
@@ -123,6 +124,9 @@ public sealed class ThermalStepRecord
     public double AvgGpuClockMhz { get; set; }
     public double AvgCpuPowerW { get; set; }
     public double AvgGpuPowerW { get; set; }
+    public double AvgCpuBenchScore { get; set; }
+    public double CpuBenchSlopePctPerSec { get; set; }
+    public Dictionary<string, double> BoardTemps { get; set; } = new();
     public bool CpuThrottled { get; set; }
     public bool GpuThrottled { get; set; }
     public double EquilibriumDeltaDba { get; set; }
@@ -136,6 +140,12 @@ public sealed class FanThermalSensitivity
     public double CpuCoolingDegPer10Pct { get; set; }
     public double GpuCoolingDegPer10Pct { get; set; }
     public double VrmCoolingDegPer10Pct { get; set; }
+    public double BenchGainPctPer10Pct { get; set; }
+    public double BoardCoolingDegPer10Pct { get; set; }
+    public string? BestBoardSensorId { get; set; }
+    public string? BestBoardSensorFanControlId { get; set; }
+    public string? BestBoardSensorName { get; set; }
+    public bool LowSpeedScoreDeclining { get; set; }
     public double AvgTimeConstantSec { get; set; } = 25.0;
     public DominantHeatSource DominantSource { get; set; } = DominantHeatSource.Mixed;
     public double CpuWeight { get; set; }
@@ -169,8 +179,9 @@ public sealed class DynamicTransientProfile
 
 public sealed class CalibrationProfile
 {
-    public string SchemaVersion { get; set; } = "3.0";
+    public string SchemaVersion { get; set; } = "4.0";
     public int CompletedStage { get; set; } = 3;
+    public string CoolingType { get; set; } = "water";
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public string MachineName { get; set; } = Environment.MachineName;
     public CalibrationSpeedMode SpeedMode { get; set; } = CalibrationSpeedMode.Standard;
@@ -188,6 +199,7 @@ public sealed class CalibrationProfile
     public double BaseCpuLoadBaselineC { get; set; } = 74.0;
     public double BaseGpuLoadBaselineC { get; set; } = 68.0;
     public double PeakCpuClockMhz { get; set; } = 5200.0;
+    public double PeakCpuBenchScore { get; set; }
     public double PeakGpuClockMhz { get; set; } = 2950.0;
 
     public string PrimaryCpuTempSensorId { get; set; } = string.Empty;

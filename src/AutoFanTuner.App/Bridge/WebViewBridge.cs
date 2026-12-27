@@ -63,11 +63,6 @@ public sealed class WebViewBridge : IDisposable
 
         _currentProfile = ProfileStorage.LoadLatestProfile();
         _mobileAudio.SampleReceived += OnAudioSample;
-        _mobileAudio.UserAnnoyanceMarked += () =>
-        {
-            _activeOrchestrator?.RecordUserAnnoyanceMark();
-            PushEvent("toast", new { type = "info", text = "已记录手机端听感拐点" });
-        };
 
         // Non-reentrant 1500ms live telemetry poller (completely paused during calibration)
         _livePollTimer = new Timer(_ => PollLiveTelemetry(), null, 1800, 1500);
@@ -339,7 +334,6 @@ public sealed class WebViewBridge : IDisposable
     {
         if (payload.TryGetProperty("annoyed", out var ann) && ann.GetBoolean())
         {
-            _mobileAudio.NotifyAnnoyanceButtonPressed();
             return new { ok = true };
         }
 
@@ -395,6 +389,10 @@ public sealed class WebViewBridge : IDisposable
             ? parsed
             : (_currentProfile?.SpeedMode ?? CalibrationSpeedMode.Standard);
 
+        var coolingType = payload.TryGetProperty("coolingType", out var ctEl) && !string.IsNullOrWhiteSpace(ctEl.GetString())
+            ? ctEl.GetString()!
+            : (_currentProfile?.CoolingType ?? "water");
+
         // Apply any pending user drag-and-drop placements before Stage 2 or 3
         if (payload.TryGetProperty("placements", out var plEl) && plEl.ValueKind == JsonValueKind.Object)
         {
@@ -427,7 +425,7 @@ public sealed class WebViewBridge : IDisposable
             {
                 if (stageIndex == 1)
                 {
-                    var profile = await _activeOrchestrator.RunStage1AcousticSweepAsync(speedMode, _fcInstall.ActiveConfigPath, ct);
+                    var profile = await _activeOrchestrator.RunStage1AcousticSweepAsync(speedMode, _fcInstall.ActiveConfigPath, ct, coolingType);
                     _currentProfile = profile;
                     ProfileStorage.SaveCheckpoint(profile);
                     PushEvent("stageCompleted", new
@@ -440,6 +438,7 @@ public sealed class WebViewBridge : IDisposable
                 else if (stageIndex == 2)
                 {
                     _currentProfile!.SpeedMode = speedMode;
+                    _currentProfile.CoolingType = coolingType;
                     await _activeOrchestrator.RunStage2ThermalIdAsync(_currentProfile, ct);
                     ProfileStorage.SaveCheckpoint(_currentProfile);
                     PushEvent("stageCompleted", new
