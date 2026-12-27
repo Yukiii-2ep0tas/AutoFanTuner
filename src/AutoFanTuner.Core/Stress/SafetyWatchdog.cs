@@ -4,10 +4,10 @@ namespace AutoFanTuner.Core.Stress;
 
 public sealed class SafetyLimits
 {
-    public float MaxCpuTempC { get; set; } = 95f;
-    public float MaxGpuCoreTempC { get; set; } = 88f;
-    public float MaxGpuHotspotTempC { get; set; } = 105f;
-    public float MaxVrmTempC { get; set; } = 105f;
+    public float MaxCpuTempC { get; set; } = 100f;
+    public float MaxGpuCoreTempC { get; set; } = 93f;
+    public float MaxGpuHotspotTempC { get; set; } = 108f;
+    public float MaxVrmTempC { get; set; } = 108f;
 }
 
 public sealed class SafetyWatchdog

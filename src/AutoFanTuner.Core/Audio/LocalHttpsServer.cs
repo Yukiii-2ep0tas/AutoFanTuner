@@ -41,7 +41,7 @@ public sealed class LocalHttpsServer : IDisposable
         using var gen = new QRCodeGenerator();
         using var data = gen.CreateQrCode(url, QRCodeGenerator.ECCLevel.M);
         var svg = new SvgQRCode(data);
-        return svg.GetGraphic(5, "#0f172a", "#ffffff", drawQuietZones: true);
+        return svg.GetGraphic(6, "#0f172a", "#ffffff", drawQuietZones: true, sizingMode: SvgQRCode.SizingMode.ViewBoxAttribute);
     }
 
     public static string DetectPrimaryLanIp()

@@ -312,4 +312,42 @@ public class FanControlExporterAndHardwareTests
             Assert.True(m!.GpuTempC > 0 && m.GpuTempC < 120, $"Unexpected ADLX GPU temp: {m.GpuTempC}");
         }
     }
+
+    [Fact]
+    public void QrCodeSvg_UsesResponsiveViewBoxAndSafetyCpuLimitIs100C()
+    {
+        var svg = AutoFanTuner.Core.Audio.LocalHttpsServer.GenerateQrSvg("https://192.168.31.96:18443");
+        Assert.Contains("viewBox=", svg);
+        Assert.DoesNotContain("width=\"165\"", svg);
+
+        var limits = new SafetyLimits();
+        Assert.Equal(100f, limits.MaxCpuTempC);
+    }
+
+    [Fact]
+    public async Task StagedCalibrationPipeline_SavesCheckpointsAndAppliesUserPlacements()
+    {
+        using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(sim, null, cpu, gpu, fastSimulationTiming: true);
+
+        var profile = await orch.RunStage1AcousticSweepAsync(CalibrationSpeedMode.Fast, null, CancellationToken.None);
+        Assert.Equal(1, profile.CompletedStage);
+
+        CalibrationOrchestrator.ApplyUserPlacements(sim, profile, new Dictionary<string, FanPlacement>
+        {
+            ["/lpc/it8689e/control/0"] = FanPlacement.Top,
+            ["/lpc/it8689e/control/5"] = FanPlacement.Rear
+        });
+        Assert.Equal(FanPlacement.Top, profile.FanAcoustics.Single(f => f.FanId == "/lpc/it8689e/control/0").Placement);
+
+        await orch.RunStage2ThermalIdAsync(profile, CancellationToken.None);
+        Assert.Equal(2, profile.CompletedStage);
+        Assert.NotEmpty(profile.FanSensitivities);
+
+        await orch.RunStage3TransientAsync(profile, CancellationToken.None);
+        Assert.Equal(3, profile.CompletedStage);
+    }
 }

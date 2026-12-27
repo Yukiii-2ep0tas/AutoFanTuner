@@ -43,7 +43,12 @@ public sealed class FanAcousticProfile
     public string FanControlId { get; set; } = string.Empty;
     public string FanName { get; set; } = string.Empty;
     public FanRole Role { get; set; }
+    public FanPlacement Placement { get; set; } = FanPlacement.Unassigned;
     public bool IsLocked { get; set; }
+    public bool SuspectedPump { get; set; }
+    public string? SuspectedPumpReason { get; set; }
+    public double MaxDeltaDba { get; set; }
+    public double RpmSpan { get; set; }
     public bool ForceApply { get; set; }
     public string? ExistingCurveName { get; set; }
 
@@ -164,7 +169,8 @@ public sealed class DynamicTransientProfile
 
 public sealed class CalibrationProfile
 {
-    public string SchemaVersion { get; set; } = "1.0";
+    public string SchemaVersion { get; set; } = "3.0";
+    public int CompletedStage { get; set; } = 3;
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public string MachineName { get; set; } = Environment.MachineName;
     public CalibrationSpeedMode SpeedMode { get; set; } = CalibrationSpeedMode.Standard;
@@ -175,6 +181,10 @@ public sealed class CalibrationProfile
     public double AmbientDbfsA { get; set; } = -55.0;
     public double BaseCpuIdleC { get; set; } = 40.0;
     public double BaseGpuIdleC { get; set; } = 36.0;
+    public double IdleCpuPowerW { get; set; } = 35.0;
+    public double IdleGpuPowerW { get; set; } = 25.0;
+    public Dictionary<string, double> IdleBoardTemps { get; set; } = new();
+    public Dictionary<string, string> BoardSensorRoles { get; set; } = new();
     public double BaseCpuLoadBaselineC { get; set; } = 74.0;
     public double BaseGpuLoadBaselineC { get; set; } = 68.0;
     public double PeakCpuClockMhz { get; set; } = 5200.0;

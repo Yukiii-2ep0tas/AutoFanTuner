@@ -98,10 +98,14 @@ public sealed class WebViewBridge : IDisposable
                     "installFurMark" => await HandleInstallFurMarkAsync(),
                     "relaunchAsAdmin" => HandleRelaunchAsAdmin(),
                     "setFanLocked" => HandleSetFanLocked(payload),
+                    "setFanPlacement" => HandleSetFanPlacement(payload),
                     "selectAudio" => await HandleSelectAudioAsync(payload),
                     "pushMobileAudio" => HandlePushMobileAudio(payload),
                     "preflightAudio" => await HandlePreflightAudioAsync(),
-                    "startCalibration" => await HandleStartCalibrationAsync(payload),
+                    "runStage1" => await HandleRunStageAsync(1, payload),
+                    "runStage2" => await HandleRunStageAsync(2, payload),
+                    "runStage3" => await HandleRunStageAsync(3, payload),
+                    "startCalibration" => await HandleRunStageAsync(1, payload),
                     "stopCalibration" => HandleStopCalibration(),
                     "markAnnoyed" => HandleMarkAnnoyed(),
                     "getSavedProfile" => GetSavedProfileSummary(),
@@ -227,9 +231,37 @@ public sealed class WebViewBridge : IDisposable
         {
             fan.IsLocked = locked;
             fan.LockReason = locked ? "用户手动锁定保护" : null;
+            if (locked && fan.Role == FanRole.Pump) fan.Placement = FanPlacement.Pump;
             _log.Info("Hardware", $"通道 [{fan.Name}] 锁定状态更新为: {locked}");
         }
         return new { fanId, isLocked = locked, name = fan?.Name ?? fanId };
+    }
+
+    private object HandleSetFanPlacement(JsonElement payload)
+    {
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        var fanId = payload.GetProperty("fanId").GetString() ?? "";
+        var placeStr = payload.GetProperty("placement").GetString() ?? "Unassigned";
+        var placement = Enum.TryParse<FanPlacement>(placeStr, true, out var p) ? p : FanPlacement.Unassigned;
+
+        CalibrationOrchestrator.ApplyUserPlacements(
+            _backend,
+            _currentProfile,
+            new Dictionary<string, FanPlacement> { [fanId] = placement },
+            _log);
+
+        if (_currentProfile != null)
+            ProfileStorage.SaveCheckpoint(_currentProfile);
+
+        var updatedFan = _backend.GetFans().FirstOrDefault(f => f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase));
+        return new
+        {
+            fanId,
+            placement,
+            fan = updatedFan,
+            fans = _backend.GetFans(),
+            profile = _currentProfile
+        };
     }
 
     private async Task<object> HandleSelectAudioAsync(JsonElement payload)
@@ -342,24 +374,44 @@ public sealed class WebViewBridge : IDisposable
         }
     }
 
-    private async Task<object> HandleStartCalibrationAsync(JsonElement payload)
+    private async Task<object> HandleRunStageAsync(int stageIndex, JsonElement payload)
     {
-        if (_isCalibrating) throw new InvalidOperationException("当前正在进行测算，请等待完成或点击急停。");
-        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        if (_isCalibrating) throw new InvalidOperationException("当前正在执行测算阶段，请等待完成或点击急停。");
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化，请先在第 1 步完成扫描。");
         if (!FanControlDiscovery.IsAdministrator())
             throw new InvalidOperationException("真实硬件控速与测算需要管理员权限，请先点击左下角「管理员重启」。");
+
+        if (stageIndex == 1 && (_activeAudio == null || !_activeAudio.IsConnected))
+            throw new InvalidOperationException("当前未连接有效收音设备，请先在第 2 步连接手机或电脑麦克风。");
+
+        if (stageIndex == 2 && (_currentProfile == null || _currentProfile.CompletedStage < 1))
+            throw new InvalidOperationException("请先完成阶段 3-1（声学扫频与定位），再进入烤机散热测算。");
+
+        if (stageIndex == 3 && (_currentProfile == null || _currentProfile.CompletedStage < 2))
+            throw new InvalidOperationException("请先完成阶段 3-2（满载烤机与散热掉频），再进入瞬态波动测绘。");
 
         var speedStr = payload.TryGetProperty("speedMode", out var sEl) ? sEl.GetString() : "Standard";
         var speedMode = Enum.TryParse<CalibrationSpeedMode>(speedStr, true, out var parsed)
             ? parsed
-            : CalibrationSpeedMode.Standard;
+            : (_currentProfile?.SpeedMode ?? CalibrationSpeedMode.Standard);
+
+        // Apply any pending user drag-and-drop placements before Stage 2 or 3
+        if (payload.TryGetProperty("placements", out var plEl) && plEl.ValueKind == JsonValueKind.Object)
+        {
+            var map = new Dictionary<string, FanPlacement>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in plEl.EnumerateObject())
+            {
+                if (Enum.TryParse<FanPlacement>(prop.Value.GetString(), true, out var pl))
+                    map[prop.Name] = pl;
+            }
+            if (map.Count > 0)
+                CalibrationOrchestrator.ApplyUserPlacements(_backend, _currentProfile, map, _log);
+        }
 
         _gpuStress.RefreshToolPath();
         _cpuStress.RefreshToolPath();
-        _log.Info("Calibration", $"准备启动测算 (模式={speedMode}): CPU引擎=[{_cpuStress.Name}], GPU引擎=[{_gpuStress.Name}], FurMark就绪={_gpuStress.UsingFurMark}");
+        _log.Info("Calibration", $"准备启动阶段 3-{stageIndex} (模式={speedMode}): CPU引擎=[{_cpuStress.Name}], GPU引擎=[{_gpuStress.Name}], FurMark就绪={_gpuStress.UsingFurMark}");
 
-        // Pause running FanControl ONCE before calibration so ONLY AutoFanTuner touches PawnIO/SuperIO!
-        // This completely eliminates dual-process kernel contention, ADLX crashes, and PC freeze!
         _pausedFanControlForCalibration = await PauseFanControlIfRunningAsync();
 
         _isCalibrating = true;
@@ -373,26 +425,53 @@ public sealed class WebViewBridge : IDisposable
         {
             try
             {
-                var profile = await _activeOrchestrator.RunFullCalibrationAsync(speedMode, _fcInstall.ActiveConfigPath, ct);
-                _currentProfile = profile;
-                ProfileStorage.SaveProfile(profile);
-
-                var balanced = _solver.Solve(profile, OptimizationPreferences.ForPreset(PresetMode.Balanced));
-                PushEvent("calibrationCompleted", new
+                if (stageIndex == 1)
                 {
-                    profile,
-                    defaultResult = balanced
-                });
+                    var profile = await _activeOrchestrator.RunStage1AcousticSweepAsync(speedMode, _fcInstall.ActiveConfigPath, ct);
+                    _currentProfile = profile;
+                    ProfileStorage.SaveCheckpoint(profile);
+                    PushEvent("stageCompleted", new
+                    {
+                        stage = 1,
+                        profile,
+                        fans = _backend.GetFans()
+                    });
+                }
+                else if (stageIndex == 2)
+                {
+                    _currentProfile!.SpeedMode = speedMode;
+                    await _activeOrchestrator.RunStage2ThermalIdAsync(_currentProfile, ct);
+                    ProfileStorage.SaveCheckpoint(_currentProfile);
+                    PushEvent("stageCompleted", new
+                    {
+                        stage = 2,
+                        profile = _currentProfile,
+                        fans = _backend.GetFans()
+                    });
+                }
+                else
+                {
+                    await _activeOrchestrator.RunStage3TransientAsync(_currentProfile!, ct);
+                    ProfileStorage.SaveProfile(_currentProfile!);
+                    var balanced = _solver.Solve(_currentProfile!, OptimizationPreferences.ForPreset(PresetMode.Balanced));
+                    PushEvent("stageCompleted", new
+                    {
+                        stage = 3,
+                        profile = _currentProfile,
+                        fans = _backend.GetFans(),
+                        defaultResult = balanced
+                    });
+                }
             }
             catch (OperationCanceledException)
             {
-                _log.Warn("Calibration", "用户中止了测算流程");
-                PushEvent("calibrationAborted", new { reason = "已停止测算，负载已终止且风扇已恢复默认控制。" });
+                _log.Warn("Calibration", $"用户中止了阶段 3-{stageIndex}");
+                PushEvent("calibrationAborted", new { stage = stageIndex, reason = "已停止测算，负载已终止且风扇已恢复默认控制。" });
             }
             catch (Exception ex)
             {
-                _log.Error("Calibration", "测算流程异常终止", ex);
-                PushEvent("calibrationAborted", new { reason = $"测算中止：{ex.Message}" });
+                _log.Error("Calibration", $"阶段 3-{stageIndex} 异常终止", ex);
+                PushEvent("calibrationAborted", new { stage = stageIndex, reason = $"阶段 3-{stageIndex} 中止：{ex.Message}" });
             }
             finally
             {
@@ -409,7 +488,7 @@ public sealed class WebViewBridge : IDisposable
             }
         });
 
-        return new { started = true, pausedFanControl = _pausedFanControlForCalibration };
+        return new { started = true, stage = stageIndex, pausedFanControl = _pausedFanControlForCalibration };
     }
 
     private async Task<bool> PauseFanControlIfRunningAsync()
@@ -484,10 +563,13 @@ public sealed class WebViewBridge : IDisposable
     private object GetSavedProfileSummary()
     {
         if (_currentProfile == null) return new { hasProfile = false };
-        var balanced = _solver.Solve(_currentProfile, OptimizationPreferences.ForPreset(PresetMode.Balanced));
+        var balanced = _currentProfile.CompletedStage >= 3
+            ? _solver.Solve(_currentProfile, OptimizationPreferences.ForPreset(PresetMode.Balanced))
+            : null;
         return new
         {
-            hasProfile = true,
+            hasProfile = _currentProfile.CompletedStage >= 3,
+            completedStage = _currentProfile.CompletedStage,
             profile = _currentProfile,
             defaultResult = balanced
         };

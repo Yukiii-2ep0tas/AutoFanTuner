@@ -8,7 +8,7 @@
 </head>
 <body>
   <div class="layout">
-    <!-- Left Vertical Timeline Rail: Top-to-Bottom = Exact Operation Sequence -->
+    <!-- Left Vertical Timeline Rail -->
     <aside class="rail">
       <div class="rail-brand">
         <div class="brand-mark"><i data-lucide="fan"></i></div>
@@ -49,14 +49,14 @@
       </nav>
 
       <div class="rail-footer">
-        <div class="live-mini">
-          <div class="live-mini-row">
-            <span><i data-lucide="cpu"></i> CPU</span>
-            <strong id="railCpuTemp">--°C</strong>
+        <div class="rail-metric-grid">
+          <div class="rail-mcard">
+            <span><i data-lucide="cpu"></i>CPU</span>
+            <strong id="railCpuTemp">-- °C</strong>
           </div>
-          <div class="live-mini-row">
-            <span><i data-lucide="monitor"></i> GPU</span>
-            <strong id="railGpuTemp">--°C</strong>
+          <div class="rail-mcard">
+            <span><i data-lucide="monitor"></i>GPU</span>
+            <strong id="railGpuTemp">-- °C</strong>
           </div>
         </div>
 
@@ -79,7 +79,7 @@
 
     <!-- Main Content Stage -->
     <main class="stage">
-      <!-- ==================== STEP 1: HARDWARE ==================== -->
+      <!-- ==================== STEP 1: HARDWARE (CLEAN, ZERO VERSION CHIPS) ==================== -->
       <section class="view active" id="step-1">
         <header class="view-bar">
           <div class="view-title">
@@ -97,57 +97,31 @@
           </div>
         </header>
 
-        <!-- Environment Status Strip -->
-        <div class="chip-strip">
-          <div class="env-chip" id="chipAdmin">
-            <i data-lucide="shield"></i>
-            <span class="env-k">权限</span>
-            <strong id="stAdmin">--</strong>
-          </div>
-          <div class="env-chip" id="chipPawn">
-            <i data-lucide="circuit-board"></i>
-            <span class="env-k">PawnIO</span>
-            <strong id="stPawn">--</strong>
-          </div>
-          <div class="env-chip" id="chipFc">
-            <i data-lucide="gauge"></i>
-            <span class="env-k">FanControl</span>
-            <strong id="stFc">--</strong>
-          </div>
-          <div class="env-chip" id="chipAdlx">
-            <i data-lucide="monitor"></i>
-            <span class="env-k">显卡驱动</span>
-            <strong id="stAdlx">--</strong>
-          </div>
-          <div class="env-chip" id="chipStress">
-            <i data-lucide="flame"></i>
-            <span class="env-k">烤机引擎</span>
-            <strong id="stStress">--</strong>
-          </div>
-        </div>
-
-        <!-- Fan Grid -->
         <div class="view-scroll">
           <div id="fanList" class="fan-grid"></div>
         </div>
 
         <footer class="action-bar">
           <div class="action-left">
-            <span class="status-pill" id="fanCountChip">
-              <i data-lucide="fan"></i><span id="fanCountText">0 组通道</span>
-            </span>
-            <span class="status-pill" id="sensorCountChip">
-              <i data-lucide="thermometer"></i><span id="stSensors">0 个温度点</span>
-            </span>
+            <div class="mcard-inline">
+              <i data-lucide="fan"></i>
+              <span class="mk">风扇通道</span>
+              <strong id="fanCountText">0</strong>
+            </div>
+            <div class="mcard-inline">
+              <i data-lucide="thermometer"></i>
+              <span class="mk">温度点</span>
+              <strong id="stSensors">0</strong>
+            </div>
           </div>
           <button class="btn btn-primary btn-lg" id="btnNextTo2">
-            <span>下一步 · 收音</span>
+            <span>下一步 收音配置</span>
             <i data-lucide="arrow-right"></i>
           </button>
         </footer>
       </section>
 
-      <!-- ==================== STEP 2: AUDIO ==================== -->
+      <!-- ==================== STEP 2: AUDIO (FIXED QR, NO-MIC REMOVED, CONNECTED METRIC GRID) ==================== -->
       <section class="view" id="step-2">
         <header class="view-bar">
           <div class="view-title">
@@ -155,18 +129,47 @@
             <h1>收音配置</h1>
           </div>
           <div class="status-pill" id="audioSourcePill">
-            <i data-lucide="mic-off"></i><span>未连接</span>
+            <i data-lucide="mic-off"></i><span>待连接</span>
           </div>
         </header>
 
+        <!-- Prominent Connected Audio Device Metric Card Grid (shown immediately when connected) -->
+        <div id="connectedAudioGrid" class="connected-audio-grid hidden">
+          <div class="mcard mcard-ok">
+            <div class="mcard-label"><i data-lucide="check-circle-2"></i><span>已连接收音设备</span></div>
+            <div class="mcard-val mcard-val-sm" id="connAudioName">--</div>
+          </div>
+          <div class="mcard mcard-ok">
+            <div class="mcard-label"><i data-lucide="volume-2"></i><span>实时声压</span></div>
+            <div class="mcard-val mono" id="connAudioDb">-70.0 <small>dBFS</small></div>
+          </div>
+          <div class="mcard mcard-ok">
+            <div class="mcard-label"><i data-lucide="waves"></i><span>主频峰</span></div>
+            <div class="mcard-val mono" id="connAudioHz">0 <small>Hz</small></div>
+          </div>
+          <div class="mcard mcard-ok">
+            <div class="mcard-label"><i data-lucide="radio"></i><span>信号状态</span></div>
+            <div class="mcard-val mcard-val-sm" id="connAudioState">正常接收</div>
+          </div>
+        </div>
+
         <div class="audio-workspace">
-          <!-- Left Column: Source Picker -->
+          <!-- Left Column: Source Picker (No-Mic option removed) -->
           <div class="audio-nav">
-            <button class="source-card active" data-audio="mobile-cloud">
+            <button class="source-card active" data-audio="mobile-lan">
+              <i data-lucide="wifi"></i>
+              <div class="source-card-body">
+                <strong>局域网 HTTPS</strong>
+                <span class="tag-mini">手机直连</span>
+              </div>
+              <i data-lucide="chevron-right" class="source-arrow"></i>
+            </button>
+
+            <button class="source-card" data-audio="mobile-cloud">
               <i data-lucide="smartphone"></i>
               <div class="source-card-body">
                 <strong>手机扫码</strong>
-                <span class="tag-mini">云信令 + 局域网 P2P</span>
+                <span class="tag-mini">云信令 P2P</span>
               </div>
               <i data-lucide="chevron-right" class="source-arrow"></i>
             </button>
@@ -175,25 +178,7 @@
               <i data-lucide="mic"></i>
               <div class="source-card-body">
                 <strong>电脑麦克风</strong>
-                <span class="tag-mini">本机 WASAPI 直采</span>
-              </div>
-              <i data-lucide="chevron-right" class="source-arrow"></i>
-            </button>
-
-            <button class="source-card" data-audio="mobile-lan">
-              <i data-lucide="wifi"></i>
-              <div class="source-card-body">
-                <strong>局域网 HTTPS</strong>
-                <span class="tag-mini">离线自签名</span>
-              </div>
-              <i data-lucide="chevron-right" class="source-arrow"></i>
-            </button>
-
-            <button class="source-card" data-audio="none">
-              <i data-lucide="volume-x"></i>
-              <div class="source-card-body">
-                <strong>无麦克风</strong>
-                <span class="tag-mini">转速估算</span>
+                <span class="tag-mini">本机 WASAPI</span>
               </div>
               <i data-lucide="chevron-right" class="source-arrow"></i>
             </button>
@@ -201,7 +186,35 @@
 
           <!-- Right Column: Connect + Live Meter -->
           <div class="audio-detail">
-            <div class="audio-pane active" id="pane-mobile-cloud">
+            <div class="audio-pane active" id="pane-mobile-lan">
+              <div class="connect-box">
+                <div class="field-row">
+                  <button id="btnStartLan" class="btn btn-primary">
+                    <i data-lucide="play"></i><span>启动本地 HTTPS</span>
+                  </button>
+                  <a id="lanCertLink" class="btn btn-ghost hidden" target="_blank">
+                    <i data-lucide="file-key-2"></i><span>下载证书</span>
+                  </a>
+                </div>
+                <div class="qr-stage">
+                  <div id="lanQrContainer" class="qr-frame">
+                    <i data-lucide="qr-code" class="qr-placeholder"></i>
+                  </div>
+                  <div class="qr-cards">
+                    <div class="mcard">
+                      <div class="mcard-label"><i data-lucide="link"></i><span>局域网地址</span></div>
+                      <div class="mcard-val mcard-val-sm mono trunc" id="lanQrUrl">--</div>
+                    </div>
+                    <div class="mcard">
+                      <div class="mcard-label"><i data-lucide="shield-check"></i><span>证书地址</span></div>
+                      <div class="mcard-val mcard-val-sm mono trunc" id="lanCertText">--</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="audio-pane" id="pane-mobile-cloud">
               <div class="connect-box">
                 <div class="field-row">
                   <div class="input-wrap">
@@ -217,10 +230,19 @@
                   <div id="cloudQrContainer" class="qr-frame">
                     <i data-lucide="qr-code" class="qr-placeholder"></i>
                   </div>
-                  <div class="qr-meta">
-                    <div class="kv-row"><span>房间号</span><strong id="cloudRoomCode" class="mono">------</strong></div>
-                    <div class="kv-row"><span>通道状态</span><strong id="rtcStatusText">待连接</strong></div>
-                    <div class="kv-row"><span>地址</span><span id="cloudQrUrl" class="mono trunc">--</span></div>
+                  <div class="qr-cards">
+                    <div class="mcard">
+                      <div class="mcard-label"><i data-lucide="hash"></i><span>房间号</span></div>
+                      <div class="mcard-val mcard-val-sm mono" id="cloudRoomCode">------</div>
+                    </div>
+                    <div class="mcard">
+                      <div class="mcard-label"><i data-lucide="radio"></i><span>通道状态</span></div>
+                      <div class="mcard-val mcard-val-sm" id="rtcStatusText">待连接</div>
+                    </div>
+                    <div class="mcard">
+                      <div class="mcard-label"><i data-lucide="link"></i><span>扫码地址</span></div>
+                      <div class="mcard-val mcard-val-sm mono trunc" id="cloudQrUrl">--</div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -237,48 +259,20 @@
               </div>
             </div>
 
-            <div class="audio-pane" id="pane-mobile-lan">
-              <div class="connect-box">
-                <div class="field-row">
-                  <button id="btnStartLan" class="btn btn-primary">
-                    <i data-lucide="play"></i><span>启动本地 HTTPS</span>
-                  </button>
-                  <a id="lanCertLink" class="btn btn-ghost hidden" target="_blank">
-                    <i data-lucide="file-key-2"></i><span>下载证书</span>
-                  </a>
-                </div>
-                <div class="qr-stage">
-                  <div id="lanQrContainer" class="qr-frame">
-                    <i data-lucide="wifi" class="qr-placeholder"></i>
-                  </div>
-                  <div class="qr-meta">
-                    <div class="kv-row"><span>局域网地址</span><strong id="lanQrUrl" class="mono">--</strong></div>
-                    <div class="kv-row"><span>证书路径</span><span id="lanCertText" class="mono trunc">--</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="audio-pane" id="pane-none">
-              <div class="connect-box empty-state">
-                <i data-lucide="volume-x"></i>
-                <strong>已启用转速经验估算</strong>
-              </div>
-            </div>
-
+            <!-- Live Meter Metric Card Grid -->
             <div class="meter-panel">
-              <div class="meter-metrics">
-                <div class="metric-mini">
-                  <span>A-计权响度</span>
-                  <strong id="meterDbfs">-70.0 <small>dBFS(A)</small></strong>
+              <div class="mcard-grid-3">
+                <div class="mcard">
+                  <div class="mcard-label"><i data-lucide="volume-2"></i><span>A-计权响度</span></div>
+                  <div class="mcard-val mono" id="meterDbfs">-70.0 <small>dBFS</small></div>
                 </div>
-                <div class="metric-mini">
-                  <span>主频峰</span>
-                  <strong id="meterPeakHz">0 <small>Hz</small></strong>
+                <div class="mcard">
+                  <div class="mcard-label"><i data-lucide="waves"></i><span>主频峰</span></div>
+                  <div class="mcard-val mono" id="meterPeakHz">0 <small>Hz</small></div>
                 </div>
-                <div class="metric-mini">
-                  <span>突出度</span>
-                  <strong id="meterTonality">0.0 <small>dB</small></strong>
+                <div class="mcard">
+                  <div class="mcard-label"><i data-lucide="activity"></i><span>纯音突出度</span></div>
+                  <div class="mcard-val mono" id="meterTonality">0.0 <small>dB</small></div>
                 </div>
               </div>
 
@@ -288,7 +282,7 @@
 
               <div class="meter-footer">
                 <button id="btnPreflight" class="btn btn-ghost">
-                  <i data-lucide="flask-conical"></i><span>收音校验 (100%→20%)</span>
+                  <i data-lucide="flask-conical"></i><span>收音校验 (100% 满载至 20%)</span>
                 </button>
                 <span id="preflightBadge" class="status-pill hidden"></span>
               </div>
@@ -301,57 +295,54 @@
             <i data-lucide="arrow-left"></i><span>上一步</span>
           </button>
           <button class="btn btn-primary btn-lg" id="btnNextTo3">
-            <span>下一步 · 测算</span>
+            <span>下一步 分步测算</span>
             <i data-lucide="arrow-right"></i>
           </button>
         </footer>
       </section>
 
-      <!-- ==================== STEP 3: CALIBRATION ==================== -->
+      <!-- ==================== STEP 3: STAGED INTERACTIVE CALIBRATION + CHASSIS SVG ==================== -->
       <section class="view" id="step-3">
         <header class="view-bar">
           <div class="view-title">
             <span class="step-tag">03</span>
-            <h1>自动测算</h1>
+            <h1>分步测算</h1>
           </div>
 
           <div class="bar-controls">
             <div class="segmented" id="speedSegment">
               <button class="seg-btn active" data-speed="Standard">
-                <i data-lucide="target"></i><span>标准 · 热平衡</span>
+                <i data-lucide="target"></i><span>标准热平衡</span>
               </button>
               <button class="seg-btn" data-speed="Fast">
-                <i data-lucide="zap"></i><span>快速 · 指数外推</span>
+                <i data-lucide="zap"></i><span>快速外推</span>
               </button>
             </div>
-
-            <button id="btnStartCal" class="btn btn-primary btn-lg">
-              <i data-lucide="play"></i><span>开始测算</span>
-            </button>
-            <button id="btnEmergencyStop" class="btn btn-danger btn-lg hidden">
+            <button id="btnEmergencyStop" class="btn btn-danger hidden">
               <i data-lucide="octagon-x"></i><span>急停 (ESC)</span>
             </button>
           </div>
         </header>
 
+        <!-- 3 Independent Sub-Stage Tabs -->
         <div class="pipeline-strip">
-          <div class="pipe-node" id="pipe1">
-            <span class="pipe-idx">1</span>
+          <button class="pipe-node active" id="pipe1" data-substage="1">
+            <span class="pipe-idx">3-1</span>
             <i data-lucide="volume-2"></i>
-            <span>声学扫频</span>
-          </div>
+            <span>声学扫频与定位</span>
+          </button>
           <div class="pipe-arrow"><i data-lucide="chevron-right"></i></div>
-          <div class="pipe-node" id="pipe2">
-            <span class="pipe-idx">2</span>
+          <button class="pipe-node" id="pipe2" data-substage="2">
+            <span class="pipe-idx">3-2</span>
             <i data-lucide="flame"></i>
-            <span>散热与掉频</span>
-          </div>
+            <span>满载烤机散热</span>
+          </button>
           <div class="pipe-arrow"><i data-lucide="chevron-right"></i></div>
-          <div class="pipe-node" id="pipe3">
-            <span class="pipe-idx">3</span>
+          <button class="pipe-node" id="pipe3" data-substage="3">
+            <span class="pipe-idx">3-3</span>
             <i data-lucide="waves"></i>
             <span>波动与延时</span>
-          </div>
+          </button>
 
           <div class="pipe-right">
             <span id="calConvBadge" class="status-pill"><i data-lucide="clock"></i><span>就绪</span></span>
@@ -363,48 +354,172 @@
           <div id="calProgressFill" class="prog-fill"></div>
         </div>
 
-        <div class="live-kpi-row">
-          <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="cpu"></i><span>CPU 温度 / 频率 / 功耗</span></div>
-            <strong id="kpiCpu">--°C / -- MHz / --W</strong>
+        <!-- Live Sweep Drag-and-Drop Prompt Banner -->
+        <div id="sweepPromptBanner" class="sweep-banner hidden">
+          <div class="sweep-banner-left">
+            <i data-lucide="radar" class="pulse-icon"></i>
+            <strong id="sweepPromptTitle">正在扫频</strong>
           </div>
-          <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="monitor"></i><span>GPU 核心(热) / 频率 / 功耗</span></div>
-            <strong id="kpiGpu">--°C / -- MHz / --W</strong>
+          <div class="sweep-banner-cards">
+            <div class="mcard-inline"><span class="mk">当前转速</span><strong id="sweepPromptRpm" class="mono">0 RPM</strong></div>
+            <div class="mcard-inline"><span class="mk">相对增噪</span><strong id="sweepPromptDb" class="mono">+0.0 dBA</strong></div>
           </div>
-          <div class="kpi-tile">
-            <div class="kpi-head"><i data-lucide="volume-2"></i><span>相对增噪 / 实时声压</span></div>
-            <strong id="kpiNoise">+0.0 dBA / -- dBFS</strong>
+        </div>
+
+        <!-- Main Step 3 Workspace: Left = Side-View PC Chassis SVG + Drop Zones, Right = Fan Dock / Chart / Stage Report -->
+        <div class="cal-workspace">
+          <!-- Left: Interactive PC Chassis Side-View Wireframe -->
+          <div class="chassis-panel">
+            <div class="chassis-head">
+              <strong><i data-lucide="box"></i> 机箱侧面视图</strong>
+              <span class="status-pill info" id="placementCountPill">待定位</span>
+            </div>
+
+            <div class="chassis-stage" id="chassisStage">
+              <!-- Architectural Side-View PC Mid-Tower SVG Blueprint -->
+              <svg class="chassis-svg" viewBox="0 0 460 360" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <!-- Outer Case Frame -->
+                <rect x="24" y="16" width="412" height="316" rx="14" stroke="#334155" stroke-width="2.5" fill="#0c1425"/>
+                <!-- Case Feet -->
+                <rect x="52" y="332" width="44" height="10" rx="3" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+                <rect x="364" y="332" width="44" height="10" rx="3" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+                <!-- Inner Chamber -->
+                <rect x="36" y="28" width="388" height="292" rx="8" stroke="#1e293b" stroke-width="1.5" stroke-dasharray="4 4"/>
+                <!-- Motherboard Tray Outline -->
+                <rect x="110" y="96" width="218" height="168" rx="6" stroke="#1e293b" stroke-width="1.5" fill="rgba(15,23,42,0.55)"/>
+                <!-- CPU Socket / Cooler Area -->
+                <rect x="182" y="116" width="76" height="62" rx="8" stroke="#334155" stroke-width="1.5" stroke-dasharray="3 3"/>
+                <!-- RAM Slots -->
+                <line x1="274" y1="118" x2="274" y2="176" stroke="#1e293b" stroke-width="3"/>
+                <line x1="284" y1="118" x2="284" y2="176" stroke="#1e293b" stroke-width="3"/>
+                <line x1="294" y1="118" x2="294" y2="176" stroke="#1e293b" stroke-width="3"/>
+                <line x1="304" y1="118" x2="304" y2="176" stroke="#1e293b" stroke-width="3"/>
+                <!-- PSU Shroud (Bottom-Left) -->
+                <path d="M36 270 H164 V320 H36 Z" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+                <text x="100" y="299" text-anchor="middle" fill="#475569" font-size="11" font-family="Segoe UI, sans-serif">电源仓</text>
+                <!-- Rear IO / PCIe Brackets -->
+                <line x1="24" y1="98" x2="36" y2="98" stroke="#475569" stroke-width="2"/>
+                <line x1="24" y1="176" x2="36" y2="176" stroke="#475569" stroke-width="2"/>
+                <line x1="24" y1="210" x2="36" y2="210" stroke="#475569" stroke-width="2"/>
+                <line x1="24" y1="246" x2="36" y2="246" stroke="#475569" stroke-width="2"/>
+                <!-- Front Airflow Grille Hints -->
+                <line x1="428" y1="64" x2="428" y2="284" stroke="#38bdf8" stroke-opacity="0.25" stroke-width="2" stroke-dasharray="6 6"/>
+                <!-- Top Exhaust Grille Hints -->
+                <line x1="86" y1="22" x2="360" y2="22" stroke="#38bdf8" stroke-opacity="0.25" stroke-width="2" stroke-dasharray="6 6"/>
+              </svg>
+
+              <!-- 6 Interactive Drop Zones Overlay -->
+              <div class="drop-zone zone-top" data-zone="Top">
+                <div class="zone-label"><i data-lucide="arrow-up-from-line"></i><span>顶部</span></div>
+                <div class="zone-slots" data-zone-slots="Top"></div>
+              </div>
+
+              <div class="drop-zone zone-rear" data-zone="Rear">
+                <div class="zone-label"><i data-lucide="arrow-left-from-line"></i><span>背部</span></div>
+                <div class="zone-slots" data-zone-slots="Rear"></div>
+              </div>
+
+              <div class="drop-zone zone-pump" data-zone="Pump">
+                <div class="zone-label"><i data-lucide="droplets"></i><span>水泵</span></div>
+                <div class="zone-slots" data-zone-slots="Pump"></div>
+              </div>
+
+              <div class="drop-zone zone-front" data-zone="Front">
+                <div class="zone-label"><i data-lucide="arrow-right-to-line"></i><span>前部</span></div>
+                <div class="zone-slots" data-zone-slots="Front"></div>
+              </div>
+
+              <div class="drop-zone zone-gpu" data-zone="Gpu">
+                <div class="zone-label"><i data-lucide="monitor"></i><span>显卡</span></div>
+                <div class="zone-slots" data-zone-slots="Gpu"></div>
+              </div>
+
+              <div class="drop-zone zone-bottom" data-zone="Bottom">
+                <div class="zone-label"><i data-lucide="arrow-down-to-line"></i><span>底部</span></div>
+                <div class="zone-slots" data-zone-slots="Bottom"></div>
+              </div>
+            </div>
           </div>
-          <div class="kpi-tile kpi-action">
-            <div class="kpi-head"><i data-lucide="ear"></i><span>听感拐点</span></div>
+
+          <!-- Right: Context-Aware Stage Area (Fan Dock + Stage Result Cards + Live Telemetry Chart) -->
+          <div class="cal-right-pane">
+            <!-- Stage 3-1 Dock: Draggable Spinning Fans + Stage 1 Summary -->
+            <div id="stage1Pane" class="substage-pane active">
+              <div class="subpane-head">
+                <strong id="stage1HeadTitle">风扇列表（拖入左侧机箱定位）</strong>
+                <span id="stage1StatusBadge" class="status-pill">就绪</span>
+              </div>
+              <div id="draggableFanDock" class="drag-fan-list"></div>
+              <div id="stage1ReportHost" class="report-host hidden"></div>
+            </div>
+
+            <!-- Stage 3-2 & 3-3 Pane: Real-time Chart + Stage Report Cards -->
+            <div id="stageThermalPane" class="substage-pane">
+              <div class="subpane-head">
+                <strong id="calStatusMsg">就绪</strong>
+                <div class="legend-inline">
+                  <span><i class="swatch sw-cpu"></i>CPU</span>
+                  <span><i class="swatch sw-gpu"></i>GPU</span>
+                  <span><i class="swatch sw-db"></i>增噪</span>
+                </div>
+              </div>
+              <div class="chart-canvas-host" id="liveChartHost">
+                <canvas id="liveTelemetryCanvas" height="200"></canvas>
+              </div>
+              <div id="stage2ReportHost" class="report-host hidden"></div>
+              <div id="stage3ReportHost" class="report-host hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Live Telemetry Metric Card Grid (NO slashes or middle dots!) -->
+        <div class="mcard-grid-6">
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 温度</span></div>
+            <div class="mcard-val mono" id="kpiCpuTemp">-- <small>°C</small></div>
+          </div>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="zap"></i><span>CPU 功耗</span></div>
+            <div class="mcard-val mono" id="kpiCpuPower">-- <small>W</small></div>
+          </div>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="monitor"></i><span>GPU 核心</span></div>
+            <div class="mcard-val mono" id="kpiGpuTemp">-- <small>°C</small></div>
+          </div>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="flame"></i><span>GPU 功耗</span></div>
+            <div class="mcard-val mono" id="kpiGpuPower">-- <small>W</small></div>
+          </div>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="volume-2"></i><span>相对增噪</span></div>
+            <div class="mcard-val mono" id="kpiNoise">+0.0 <small>dBA</small></div>
+          </div>
+          <div class="mcard mcard-action">
+            <div class="mcard-label"><i data-lucide="ear"></i><span>听感拐点</span></div>
             <button id="btnMarkAnnoyed" class="btn btn-warn btn-sm" disabled>
               <i data-lucide="bell-ring"></i><span>开始觉得吵</span>
             </button>
           </div>
         </div>
 
-        <div class="chart-card flex-1">
-          <div class="chart-card-head">
-            <strong id="calStatusMsg">就绪</strong>
-            <div class="legend-inline">
-              <span><i class="swatch sw-cpu"></i>CPU °C</span>
-              <span><i class="swatch sw-gpu"></i>GPU °C</span>
-              <span><i class="swatch sw-db"></i>ΔdBA</span>
-            </div>
-          </div>
-          <div class="chart-canvas-host">
-            <canvas id="liveTelemetryCanvas" height="230"></canvas>
-          </div>
-        </div>
-
         <footer class="action-bar">
-          <button class="btn btn-ghost" id="btnBackTo2">
-            <i data-lucide="arrow-left"></i><span>上一步</span>
-          </button>
-          <button class="btn btn-ghost hidden" id="btnGoResults">
-            <span>查看曲线</span><i data-lucide="arrow-right"></i>
-          </button>
+          <div class="action-left">
+            <button class="btn btn-ghost" id="btnBackTo2">
+              <i data-lucide="arrow-left"></i><span>上一步</span>
+            </button>
+            <button class="btn btn-ghost hidden" id="btnRerunSubstage">
+              <i data-lucide="rotate-ccw"></i><span>重测本步</span>
+            </button>
+          </div>
+
+          <div class="export-group">
+            <button id="btnRunSubstage" class="btn btn-primary btn-lg">
+              <i data-lucide="play"></i><span>开始 3-1 声学扫频</span>
+            </button>
+            <button id="btnConfirmNextSubstage" class="btn btn-ok btn-lg hidden">
+              <i data-lucide="check-circle-2"></i><span>确认本步结果，进入下一步</span>
+            </button>
+          </div>
         </footer>
       </section>
 
@@ -462,18 +577,23 @@
             </div>
           </div>
 
-          <div class="pred-box">
-            <div class="pred-item">
-              <span>满载温度</span>
-              <strong id="outTemp">--</strong>
+          <!-- Metric Card Grid for Predictions (Zero Slashes) -->
+          <div class="mcard-grid-4">
+            <div class="mcard">
+              <div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 满载</span></div>
+              <div class="mcard-val mono" id="outCpuTemp">-- <small>°C</small></div>
             </div>
-            <div class="pred-item">
-              <span>满载增噪</span>
-              <strong id="outNoise">--</strong>
+            <div class="mcard">
+              <div class="mcard-label"><i data-lucide="monitor"></i><span>GPU 满载</span></div>
+              <div class="mcard-val mono" id="outGpuTemp">-- <small>°C</small></div>
             </div>
-            <div class="pred-item">
-              <span>频率留存</span>
-              <strong id="outClock">--</strong>
+            <div class="mcard">
+              <div class="mcard-label"><i data-lucide="volume-2"></i><span>满载增噪</span></div>
+              <div class="mcard-val mono" id="outNoise">-- <small>dBA</small></div>
+            </div>
+            <div class="mcard">
+              <div class="mcard-label"><i data-lucide="gauge"></i><span>频率留存</span></div>
+              <div class="mcard-val mono" id="outClock">-- <small>%</small></div>
             </div>
           </div>
         </div>
@@ -497,7 +617,7 @@
 
         <footer class="action-bar">
           <button class="btn btn-ghost" id="btnBackTo3">
-            <i data-lucide="arrow-left"></i><span>重新测算</span>
+            <i data-lucide="arrow-left"></i><span>返回测算</span>
           </button>
 
           <div class="export-group">

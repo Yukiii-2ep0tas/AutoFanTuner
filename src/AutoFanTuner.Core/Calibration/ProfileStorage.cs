@@ -13,6 +13,16 @@ public static class ProfileStorage
     public static string DefaultProfileDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AutoFanTuner", "profiles");
 
+    public static string SaveCheckpoint(CalibrationProfile profile, string? directory = null)
+    {
+        var dir = directory ?? DefaultProfileDirectory;
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "latest_profile.json");
+        var json = JsonSerializer.Serialize(profile, JsonOpts);
+        File.WriteAllText(path, json);
+        return path;
+    }
+
     public static string SaveProfile(CalibrationProfile profile, string? directory = null)
     {
         var dir = directory ?? DefaultProfileDirectory;

@@ -271,9 +271,15 @@ public sealed class LhmHardwareBackend : IHardwareBackend
 
         PumpDetector.ApplyDetection(_fans, _optionalFcConfig?.FlatCurvePercents);
 
+        foreach (var f in _fans)
+        {
+            if (f.Role == FanRole.GpuFan) f.Placement = FanPlacement.Gpu;
+            else if (f.Role == FanRole.Pump) f.Placement = FanPlacement.Pump;
+        }
+
         foreach (var f in _fans.Where(x => !x.IsHidden))
         {
-            _log.Info("Hardware", $"通道就绪: [{f.Name}] Id={f.Id} -> FCId={f.FanControlId} Role={f.Role} RPM={f.CurrentRpm:F0} Locked={f.IsLocked}");
+            _log.Info("Hardware", $"通道就绪: [{f.Name}] Id={f.Id} -> FCId={f.FanControlId} Role={f.Role} Placement={f.Placement} RPM={f.CurrentRpm:F0} Locked={f.IsLocked}");
         }
     }
 
@@ -416,7 +422,9 @@ public sealed class LhmHardwareBackend : IHardwareBackend
                 foreach (var (fanId, pct) in commands)
                 {
                     var fan = _fans.FirstOrDefault(f => f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase));
-                    if (fan != null && (fan.IsLocked || fan.IsReadOnlyObservation)) continue;
+                    if (fan != null && fan.IsReadOnlyObservation) continue;
+                    // Locked channels (e.g. Water Pump) can never be slowed down, only pinned to >=95% during thermal load!
+                    if (fan != null && fan.IsLocked && !(fan.Role == FanRole.Pump && pct >= 95f)) continue;
 
                     // Route AMD ADLX GPU fan directly to native amdadlx64.dll!
                     if (_adlx != null && _adlx.IsAvailable &&

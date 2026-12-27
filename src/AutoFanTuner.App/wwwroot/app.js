@@ -1,4 +1,4 @@
-// AutoFan Tuner — Visual-Flow UI with Tactile Busy Buttons, Result Dialogs & Live Logs
+// AutoFan Tuner v3.0 — Staged Calibration, Interactive Side-View Chassis SVG, Spinning RPM Rotors & Metric Card Grids
 
 const rpcPending = new Map();
 let rpcSeq = 1;
@@ -17,11 +17,6 @@ function renderIcons() {
   }
 }
 
-/**
- * Tactile async button runner:
- * Visually depresses button + shows spinner while backend executes,
- * releases cleanly when finished, and pops a clear Success / Error dialog.
- */
 async function runButtonAction(btn, asyncFn, opts = {}) {
   if (!btn || btn.classList.contains("is-busy")) return;
   const origHtml = btn.innerHTML;
@@ -66,10 +61,29 @@ function showResultDialog(kind, title, message, showLogBtn = false) {
   renderIcons();
 }
 
+const PLACEMENT_LABELS = {
+  Unassigned: "待定位",
+  Top: "顶部",
+  Front: "前部",
+  Rear: "背部",
+  Bottom: "底部",
+  Gpu: "显卡",
+  Pump: "水泵"
+};
+
 const state = {
   step: 1,
+  subStage: 1,         // 1 = Acoustic & Placement, 2 = Thermal Burn-In, 3 = Transient
+  completedStage: 0,   // 0, 1, 2, 3
   report: null,
-  audioMode: "mobile-cloud",
+  fans: [],            // live fan channels array
+  fanRpms: {},         // fanId -> live RPM
+  fanDba: {},          // fanId -> latest measured ΔdBA
+  placements: {},      // fanId -> FanPlacement string
+  activeSweepingFanId: null,
+  audioMode: "mobile-lan",
+  audioConnected: false,
+  audioSourceName: "",
   speedMode: "Standard",
   isCalibrating: false,
   profile: null,
@@ -88,6 +102,47 @@ const state = {
 
 const liveChart = new window.LiveTelemetryChart(document.getElementById("liveTelemetryCanvas"));
 const curveChart = new window.FanCurveChart(document.getElementById("fanCurveCanvas"));
+
+// ==================== Spinning 5-Blade SVG Rotor Helper ====================
+function rpmToSpinVars(rpm) {
+  const r = Number(rpm || 0);
+  if (r < 80) return { dur: "0s", play: "paused" };
+  // Visual period scales cleanly from 2.2s (300 RPM) down to 0.22s (3200 RPM)
+  const durSec = Math.max(0.20, Math.min(2.4, 720 / r));
+  return { dur: `${durSec.toFixed(2)}s`, play: "running" };
+}
+
+function fanRotorHtml(fanId, rpm, isPump = false, isSmall = false) {
+  const { dur, play } = rpmToSpinVars(rpm);
+  return `
+    <div class="rotor-wrap ${isPump ? "is-pump" : ""} ${isSmall ? "is-sm" : ""}" data-rotor-fan="${escapeHtml(fanId)}">
+      <svg class="rotor-svg" style="--rpm-dur:${dur};--rpm-play:${play}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+        <path d="M12 9.8C12 6.2 14.6 3.5 16.4 5.2C17.8 6.5 15.6 9.8 13.7 10.6"/>
+        <path d="M14.2 12C17.8 12 20.5 14.6 18.8 16.4C17.5 17.8 14.2 15.6 13.4 13.7"/>
+        <path d="M12 14.2C12 17.8 9.4 20.5 7.6 18.8C6.2 17.5 8.4 14.2 10.3 13.4"/>
+        <path d="M9.8 12C6.2 12 3.5 9.4 5.2 7.6C6.5 6.2 9.8 8.4 10.6 10.3"/>
+      </svg>
+    </div>`;
+}
+
+function updateLiveRotors(rpmMap) {
+  if (!rpmMap) return;
+  for (const [fanId, rpm] of Object.entries(rpmMap)) {
+    state.fanRpms[fanId] = Number(rpm || 0);
+    const { dur, play } = rpmToSpinVars(rpm);
+    document.querySelectorAll(`[data-rotor-fan="${CSS.escape(fanId)}"] .rotor-svg`).forEach(svg => {
+      svg.style.setProperty("--rpm-dur", dur);
+      svg.style.setProperty("--rpm-play", play);
+    });
+    document.querySelectorAll(`[data-rpm-text="${CSS.escape(fanId)}"]`).forEach(el => {
+      el.innerHTML = `${Math.round(rpm || 0)} <small>RPM</small>`;
+    });
+    document.querySelectorAll(`[data-chip-rpm="${CSS.escape(fanId)}"]`).forEach(el => {
+      el.textContent = `${Math.round(rpm || 0)}`;
+    });
+  }
+}
 
 // ==================== Bridge Listener ====================
 window.chrome.webview.addEventListener("message", ev => {
@@ -125,25 +180,16 @@ function handleBackendEvent(name, data) {
     renderIcons();
   } else if (name === "calibrationProgress") {
     updateCalibrationProgress(data);
-  } else if (name === "calibrationCompleted") {
-    state.isCalibrating = false;
-    state.profile = data.profile;
-    state.currentOpt = data.defaultResult;
-    state.activePreset = "Balanced";
-    setCalibratingUi(false);
-    setPipelineStage(4);
-    setDot("dotStep3", "ok");
-    setDot("dotStep4", "ok");
-    document.getElementById("btnGoResults").classList.remove("hidden");
-    goStep(4);
-    applyPresetUi("Balanced", false);
-    renderOptimizationResult(state.currentOpt);
-    showResultDialog("ok", "测算完成", "已完成声学、散热与波动三阶段标定，并生成安静 / 均衡 / 性能三档最优曲线。", false);
+  } else if (name === "stageCompleted") {
+    handleStageCompleted(data);
   } else if (name === "calibrationAborted") {
     state.isCalibrating = false;
+    state.activeSweepingFanId = null;
     setCalibratingUi(false);
+    document.getElementById("sweepPromptBanner").classList.add("hidden");
     setDot("dotStep3", "warn");
     document.getElementById("calStatusMsg").textContent = data.reason;
+    renderChassisAndDock();
     showResultDialog("warn", "测算已中止", data.reason, true);
   }
 }
@@ -164,9 +210,7 @@ function appendLogEntry(entry) {
     badge.classList.remove("hidden");
   }
   const modal = document.getElementById("logModal");
-  if (!modal.classList.contains("hidden")) {
-    renderLogLine(entry);
-  }
+  if (!modal.classList.contains("hidden")) renderLogLine(entry);
 }
 
 function renderAllLogs() {
@@ -207,15 +251,19 @@ function goStep(n) {
     btn.classList.toggle("active", s === n);
     btn.classList.toggle("done", s < n);
   });
-  if (n === 3) setTimeout(() => liveChart.draw(), 30);
+  if (n === 3) {
+    renderChassisAndDock();
+    setSubStage(state.subStage);
+    setTimeout(() => liveChart.draw(), 30);
+  }
   if (n === 4 && state.currentOpt) setTimeout(() => curveChart.render(getSelectedPlan()), 30);
 }
 
 document.querySelectorAll(".tl-step").forEach(btn => {
   btn.addEventListener("click", () => {
     const target = Number(btn.dataset.step);
-    if (target === 4 && !state.profile) {
-      showResultDialog("warn", "尚无曲线数据", "请先在第 3 步完成一次全自动测算。", false);
+    if (target === 4 && (!state.profile || state.completedStage < 3)) {
+      showResultDialog("warn", "尚无完整曲线", "请先在第 3 步完成全部三个测算子阶段。", false);
       return;
     }
     goStep(target);
@@ -226,33 +274,22 @@ document.querySelectorAll(".tl-step").forEach(btn => {
 async function runSystemCheck() {
   const report = await rpc("systemCheck", {});
   state.report = report;
+  state.fans = (report.fans || []).filter(f => !f.isHidden);
 
-  const chipAdmin = document.getElementById("chipAdmin");
-  document.getElementById("stAdmin").textContent = report.isAdmin ? "管理员" : "标准用户";
-  chipAdmin.className = "env-chip " + (report.isAdmin ? "ok" : "warn");
+  state.fans.forEach(f => {
+    state.fanRpms[f.id] = f.currentRpm || 0;
+    if (!state.placements[f.id]) {
+      state.placements[f.id] = f.placement || (f.role === "GpuFan" ? "Gpu" : f.role === "Pump" ? "Pump" : "Unassigned");
+    }
+  });
+
   document.getElementById("btnAdmin").classList.toggle("hidden", report.isAdmin);
-
-  const chipPawn = document.getElementById("chipPawn");
-  document.getElementById("stPawn").textContent = report.pawnIoInstalled ? (report.pawnIoVersion || "已就绪") : "未安装";
-  chipPawn.className = "env-chip " + (report.pawnIoInstalled ? "ok" : "warn");
-
-  const chipFc = document.getElementById("chipFc");
-  document.getElementById("stFc").textContent = report.fanControlFound ? `v${report.fanControlVersion || "OK"}` : "未安装";
-  chipFc.className = "env-chip " + (report.fanControlFound ? "ok" : "warn");
-
-  const chipAdlx = document.getElementById("chipAdlx");
-  document.getElementById("stAdlx").textContent = report.adlxActive ? "ADLX" : "LHM";
-  chipAdlx.className = "env-chip " + (report.adlxActive ? "ok" : "");
-
-  const chipStress = document.getElementById("chipStress");
-  document.getElementById("stStress").textContent = report.furMarkFound ? "FurMark 2" : "待安装";
-  chipStress.className = "env-chip " + (report.furMarkFound ? "ok" : "warn");
   document.getElementById("btnInstallFurMark").classList.toggle("hidden", !!report.furMarkFound);
-
-  document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length} 个温度点`;
+  document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
   setDot("dotStep1", report.isAdmin ? "ok" : "warn");
 
-  renderFanList(report.fans || []);
+  renderFanList(state.fans);
+  renderChassisAndDock();
 
   const sel = document.getElementById("wasapiSelect");
   sel.innerHTML = (report.audioDevices || []).length
@@ -263,37 +300,36 @@ async function runSystemCheck() {
 }
 
 function renderFanList(fans) {
-  const visible = fans.filter(f => !f.isHidden);
-  document.getElementById("fanCountText").textContent = `${visible.length} 组通道`;
+  document.getElementById("fanCountText").textContent = `${fans.length}`;
   const host = document.getElementById("fanList");
-  if (visible.length === 0) {
-    host.innerHTML = `<div class="connect-box empty-state"><i data-lucide="shield-alert"></i><strong>未扫描到风扇，请点击左下角「管理员重启」</strong></div>`;
+  if (fans.length === 0) {
+    host.innerHTML = `<div class="connect-box"><strong style="display:flex;align-items:center;gap:8px;"><i data-lucide="shield-alert"></i>未扫描到风扇，请点击左下角「管理员重启」</strong></div>`;
     renderIcons();
     return;
   }
 
-  host.innerHTML = visible.map(f => {
-    const iconName = f.role === "Pump" ? "droplets" : f.role === "GpuFan" ? "monitor" : "fan";
-    const roleLabel = f.role === "Pump" ? "水泵" : f.role === "GpuFan" ? "显卡" : "风扇";
-    const roleCls = f.role === "Pump" ? "warn" : f.role === "GpuFan" ? "info" : "ok";
-    const stateLabel = f.isLocked ? "锁定保护" : (f.isReadOnlyObservation ? "只读观测" : "参与调优");
-    const stateIcon = f.isLocked ? "lock" : (f.isReadOnlyObservation ? "eye" : "check");
+  host.innerHTML = fans.map(f => {
+    const isPump = f.role === "Pump" || state.placements[f.id] === "Pump";
+    const roleLabel = isPump ? "水泵" : f.role === "GpuFan" ? "显卡" : "风扇";
+    const roleCls = isPump ? "warn" : f.role === "GpuFan" ? "info" : "ok";
+    const stateLabel = f.isLocked ? "锁定保护" : "参与调优";
+    const stateIcon = f.isLocked ? "lock" : "check";
 
     return `
       <div class="fan-card ${f.isLocked ? "locked" : ""}" data-fan-id="${escapeHtml(f.id)}">
         <div class="fan-head">
-          <div class="fan-icon"><i data-lucide="${iconName}"></i></div>
+          ${fanRotorHtml(f.id, f.currentRpm || 0, isPump, false)}
           <div class="fan-title" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
           <span class="status-pill ${roleCls}">${roleLabel}</span>
         </div>
         <div class="fan-nums">
-          <div class="fan-num-col">
-            <span>转速</span>
-            <strong class="fan-rpm">${Math.round(f.currentRpm || 0)}</strong>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="gauge"></i><span>当前转速</span></div>
+            <div class="mcard-val mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(f.currentRpm || 0)} <small>RPM</small></div>
           </div>
-          <div class="fan-num-col">
-            <span>占空比</span>
-            <strong class="fan-pct">${Math.round(f.currentPercent || 0)}%</strong>
+          <div class="mcard">
+            <div class="mcard-label"><i data-lucide="percent"></i><span>占空比</span></div>
+            <div class="mcard-val mono fan-pct">${Math.round(f.currentPercent || 0)} <small>%</small></div>
           </div>
         </div>
         <div class="fan-foot">
@@ -318,14 +354,14 @@ function renderFanList(fans) {
       const nextLock = btn.dataset.locked !== "true";
       runButtonAction(btn, async () => {
         const res = await rpc("setFanLocked", { fanId: id, isLocked: nextLock });
-        const fan = state.report.fans.find(x => x.id === id);
+        const fan = state.fans.find(x => x.id === id);
         if (fan) fan.isLocked = nextLock;
-        renderFanList(state.report.fans);
+        renderFanList(state.fans);
         return res;
       }, {
         busyText: "更新中",
         successTitle: nextLock ? "已锁定保护" : "已解锁通道",
-        onSuccess: res => `[${res.name}] ${nextLock ? "将保持原状态，不参与调速扫频。" : "已加入全自动调优。"}`
+        onSuccess: res => `[${res.name}] ${nextLock ? "将保持锁定状态，不参与降速扫频。" : "已加入自动测算。"}`
       }).catch(() => {});
     });
   });
@@ -334,36 +370,36 @@ function renderFanList(fans) {
 function updateLiveHardware(data) {
   const s = data.snap;
   if (!s) return;
-  document.getElementById("railCpuTemp").textContent = s.cpuTempC ? `${s.cpuTempC.toFixed(1)}°C` : "--°C";
-  document.getElementById("railGpuTemp").textContent = s.gpuTempC ? `${s.gpuTempC.toFixed(1)}°C` : "--°C";
+  document.getElementById("railCpuTemp").textContent = s.cpuTempC ? `${s.cpuTempC.toFixed(1)} °C` : "-- °C";
+  document.getElementById("railGpuTemp").textContent = s.gpuTempC ? `${s.gpuTempC.toFixed(1)} °C` : "-- °C";
 
+  if (!state.isCalibrating) {
+    document.getElementById("kpiCpuTemp").innerHTML = s.cpuTempC ? `${s.cpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
+    document.getElementById("kpiCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("kpiGpuTemp").innerHTML = s.gpuTempC ? `${s.gpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
+    document.getElementById("kpiGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+  }
+
+  const rpmMap = {};
   (data.fans || []).forEach(f => {
+    rpmMap[f.id] = f.currentRpm || 0;
     const card = document.querySelector(`.fan-card[data-fan-id="${CSS.escape(f.id)}"]`);
     if (card) {
-      const rpmEl = card.querySelector(".fan-rpm");
       const pctEl = card.querySelector(".fan-pct");
-      if (rpmEl) rpmEl.textContent = Math.round(f.currentRpm || 0);
-      if (pctEl) pctEl.textContent = `${Math.round(f.currentPercent || 0)}%`;
+      if (pctEl) pctEl.innerHTML = `${Math.round(f.currentPercent || 0)} <small>%</small>`;
     }
   });
+  updateLiveRotors(rpmMap);
 }
 
-// ==================== Step 2: Audio & WebRTC PC Peer ====================
+// ==================== Step 2: Audio ====================
 document.querySelectorAll(".source-card").forEach(btn => {
-  btn.addEventListener("click", async () => {
+  btn.addEventListener("click", () => {
     document.querySelectorAll(".source-card").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".audio-pane").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
-    const mode = btn.dataset.audio;
-    state.audioMode = mode;
-    document.getElementById(`pane-${mode}`).classList.add("active");
-
-    if (mode === "none") {
-      stopWebRtcSession();
-      await rpc("selectAudio", { mode: "none" });
-      setAudioPill("volume-x", "转速估算", "info");
-      setDot("dotStep2", "ok");
-    }
+    state.audioMode = btn.dataset.audio;
+    document.getElementById(`pane-${state.audioMode}`).classList.add("active");
   });
 });
 
@@ -400,7 +436,7 @@ document.getElementById("btnStartLan").addEventListener("click", e => {
     const certLink = document.getElementById("lanCertLink");
     certLink.href = res.certUrl;
     certLink.classList.remove("hidden");
-    setAudioPill("wifi", "等待扫码", "info");
+    setAudioPill("wifi", "等待手机扫码", "info");
     return res;
   }, {
     busyText: "启动中",
@@ -514,15 +550,28 @@ function stopWebRtcSession() {
 
 function updateAudioMeter(sample) {
   const db = Number(sample.dbfsA ?? -70);
-  document.getElementById("meterDbfs").innerHTML = `${db.toFixed(1)} <small>dBFS(A)</small>`;
-  document.getElementById("meterPeakHz").innerHTML = `${Math.round(sample.peakFrequencyHz || 0)} <small>Hz</small>`;
-  document.getElementById("meterTonality").innerHTML = `${Number(sample.tonalityProminenceDb || 0).toFixed(1)} <small>dB</small>`;
+  const hz = Math.round(sample.peakFrequencyHz || 0);
+  const ton = Number(sample.tonalityProminenceDb || 0);
+
+  document.getElementById("meterDbfs").innerHTML = `${db.toFixed(1)} <small>dBFS</small>`;
+  document.getElementById("meterPeakHz").innerHTML = `${hz} <small>Hz</small>`;
+  document.getElementById("meterTonality").innerHTML = `${ton.toFixed(1)} <small>dB</small>`;
   const pct = Math.max(3, Math.min(100, ((db + 70) / 60) * 100));
   document.getElementById("meterBarFill").style.width = `${pct}%`;
 
   if (sample.source) {
+    state.audioConnected = true;
+    state.audioSourceName = sample.source;
     setAudioPill("mic", sample.source, "ok");
     setDot("dotStep2", "ok");
+
+    // Light up the prominent Connected Audio Device Metric Card Grid!
+    const grid = document.getElementById("connectedAudioGrid");
+    grid.classList.remove("hidden");
+    document.getElementById("connAudioName").textContent = sample.source;
+    document.getElementById("connAudioDb").innerHTML = `${db.toFixed(1)} <small>dBFS</small>`;
+    document.getElementById("connAudioHz").innerHTML = `${hz} <small>Hz</small>`;
+    document.getElementById("connAudioState").textContent = "正常接收";
   }
 }
 
@@ -531,7 +580,7 @@ document.getElementById("btnPreflight").addEventListener("click", e => {
     const res = await rpc("preflightAudio");
     const badge = document.getElementById("preflightBadge");
     badge.className = "status-pill " + (res.passed ? "ok" : "warn");
-    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 (+${res.stepDeltaDb} dBA)` : `偏弱 (+${res.stepDeltaDb} dBA)`}</span>`;
+    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 +${res.stepDeltaDb} dBA` : `偏弱 +${res.stepDeltaDb} dBA`}</span>`;
     badge.classList.remove("hidden");
     renderIcons();
     if (!res.passed) {
@@ -547,28 +596,238 @@ document.getElementById("btnPreflight").addEventListener("click", e => {
   }).catch(() => {});
 });
 
-// ==================== Step 3: Calibration ====================
+// ==================== Step 3: Interactive Chassis SVG + Drag-Drop + 3 Sub-Stages ====================
+function initChassisDropZones() {
+  document.querySelectorAll(".drop-zone").forEach(zone => {
+    zone.addEventListener("dragover", ev => {
+      ev.preventDefault();
+      zone.classList.add("drag-over");
+    });
+    zone.addEventListener("dragleave", () => {
+      zone.classList.remove("drag-over");
+    });
+    zone.addEventListener("drop", async ev => {
+      ev.preventDefault();
+      zone.classList.remove("drag-over");
+      const fanId = ev.dataTransfer.getData("text/plain");
+      const targetZone = zone.dataset.zone;
+      if (fanId && targetZone) {
+        await assignFanPlacement(fanId, targetZone);
+      }
+    });
+  });
+}
+
+async function assignFanPlacement(fanId, placement) {
+  state.placements[fanId] = placement;
+  try {
+    const res = await rpc("setFanPlacement", { fanId, placement });
+    if (res && res.fans) state.fans = res.fans.filter(f => !f.isHidden);
+    if (res && res.profile) state.profile = res.profile;
+    showToast(`已定位至「${PLACEMENT_LABELS[placement] || placement}」${placement === "Pump" ? "（锁定 100%）" : ""}`, "ok");
+  } catch (err) {
+    showToast("定位保存失败：" + err.message, "error");
+  }
+  renderFanList(state.fans);
+  renderChassisAndDock();
+  if (state.profile && state.completedStage >= 1) renderStage1Report(state.profile);
+}
+
+function renderChassisAndDock() {
+  // 1. Render chips inside the 6 SVG chassis drop zones
+  const zones = ["Top", "Rear", "Pump", "Front", "Gpu", "Bottom"];
+  let placedCount = 0;
+
+  zones.forEach(z => {
+    const zoneEl = document.querySelector(`.drop-zone[data-zone="${z}"]`);
+    const slotEl = document.querySelector(`[data-zone-slots="${z}"]`);
+    if (!zoneEl || !slotEl) return;
+
+    const placedFans = state.fans.filter(f => (state.placements[f.id] || "Unassigned") === z);
+    placedCount += placedFans.length;
+    zoneEl.classList.toggle("has-fan", placedFans.length > 0);
+
+    slotEl.innerHTML = placedFans.map(f => {
+      const rpm = state.fanRpms[f.id] ?? f.currentRpm ?? 0;
+      const isSweep = state.activeSweepingFanId === f.id;
+      const isPump = z === "Pump" || f.role === "Pump";
+      return `
+        <div class="zone-chip ${isSweep ? "is-sweeping" : ""}" draggable="true" data-drag-fan="${escapeHtml(f.id)}" title="${escapeHtml(f.name)}">
+          ${fanRotorHtml(f.id, rpm, isPump, true)}
+          <span class="zone-chip-rpm" data-chip-rpm="${escapeHtml(f.id)}">${Math.round(rpm)}</span>
+        </div>`;
+    }).join("");
+  });
+
+  const pill = document.getElementById("placementCountPill");
+  if (pill) {
+    const total = state.fans.length;
+    pill.textContent = total > 0 && placedCount === total ? `已全部定位 ${placedCount}` : `已定位 ${placedCount}`;
+    pill.className = "status-pill " + (total > 0 && placedCount === total ? "ok" : "info");
+  }
+
+  // 2. Render draggable fan dock in Stage 3-1 right pane
+  const dock = document.getElementById("draggableFanDock");
+  if (dock) {
+    const acMap = {};
+    (state.profile?.fanAcoustics || []).forEach(a => { acMap[a.fanId] = a; });
+
+    dock.innerHTML = state.fans.map(f => {
+      const ac = acMap[f.id];
+      const pl = state.placements[f.id] || ac?.placement || "Unassigned";
+      const isPump = pl === "Pump" || f.role === "Pump" || ac?.suspectedPump;
+      const isSweep = state.activeSweepingFanId === f.id;
+      const rpm = state.fanRpms[f.id] ?? f.currentRpm ?? 0;
+      const dba = state.fanDba[f.id] ?? ac?.maxDeltaDba ?? 0;
+      const badgeCls = isPump ? "warn" : pl !== "Unassigned" ? "ok" : "info";
+
+      const optsHtml = Object.entries(PLACEMENT_LABELS).map(([k, lbl]) =>
+        `<option value="${k}" ${pl === k ? "selected" : ""}>${lbl}</option>`
+      ).join("");
+
+      return `
+        <div class="drag-fan-card ${isSweep ? "is-sweeping" : ""} ${isPump ? "is-pump" : ""}" draggable="true" data-drag-fan="${escapeHtml(f.id)}">
+          <div class="drag-fan-top">
+            ${fanRotorHtml(f.id, rpm, isPump, false)}
+            <div class="drag-fan-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+          </div>
+          <div class="drag-fan-metrics">
+            <div class="mcard">
+              <div class="mcard-label"><span>实时转速</span></div>
+              <div class="mcard-val mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(rpm)} <small>RPM</small></div>
+            </div>
+            <div class="mcard">
+              <div class="mcard-label"><span>相对增噪</span></div>
+              <div class="mcard-val mono">+${Number(dba || 0).toFixed(1)} <small>dBA</small></div>
+            </div>
+          </div>
+          <div class="drag-fan-foot">
+            <span class="status-pill ${badgeCls}">${ac?.suspectedPump ? "疑似水泵" : PLACEMENT_LABELS[pl]}</span>
+            <select class="zone-quick-select" data-quick-fan="${escapeHtml(f.id)}">${optsHtml}</select>
+          </div>
+        </div>`;
+    }).join("");
+
+    // Bind dragstart & quick-select
+    dock.querySelectorAll("[data-drag-fan]").forEach(el => {
+      el.addEventListener("dragstart", ev => {
+        ev.dataTransfer.setData("text/plain", el.dataset.dragFan);
+      });
+    });
+    dock.querySelectorAll("[data-quick-fan]").forEach(sel => {
+      sel.addEventListener("change", () => assignFanPlacement(sel.dataset.quickFan, sel.value));
+    });
+  }
+
+  // Also allow re-dragging placed chips inside the chassis
+  document.querySelectorAll(".zone-chip[data-drag-fan]").forEach(el => {
+    el.addEventListener("dragstart", ev => {
+      ev.dataTransfer.setData("text/plain", el.dataset.dragFan);
+    });
+  });
+
+  renderIcons();
+}
+
+function setSubStage(idx) {
+  state.subStage = idx;
+  [1, 2, 3].forEach(i => {
+    const el = document.getElementById(`pipe${i}`);
+    el.classList.toggle("active", i === idx);
+    el.classList.toggle("done", state.completedStage >= i && i !== idx);
+  });
+
+  document.getElementById("stage1Pane").classList.toggle("active", idx === 1);
+  document.getElementById("stageThermalPane").classList.toggle("active", idx >= 2);
+  document.getElementById("stage2ReportHost").classList.toggle("hidden", idx !== 2 || state.completedStage < 2);
+  document.getElementById("stage3ReportHost").classList.toggle("hidden", idx !== 3 || state.completedStage < 3);
+
+  updateStageButtons();
+  if (idx >= 2) setTimeout(() => liveChart.draw(), 30);
+}
+
+function updateStageButtons() {
+  const runBtn = document.getElementById("btnRunSubstage");
+  const confirmBtn = document.getElementById("btnConfirmNextSubstage");
+  const rerunBtn = document.getElementById("btnRerunSubstage");
+
+  const done = state.completedStage >= state.subStage;
+  const labels = {
+    1: "开始 3-1 声学扫频",
+    2: "开始 3-2 满载烤机",
+    3: "开始 3-3 波动测绘"
+  };
+  const nextLabels = {
+    1: "确认定位，进入 3-2 烤机",
+    2: "确认结果，进入 3-3 波动",
+    3: "查看最终拟合曲线"
+  };
+
+  runBtn.classList.toggle("hidden", state.isCalibrating || done);
+  runBtn.innerHTML = `<i data-lucide="play"></i><span>${labels[state.subStage]}</span>`;
+  confirmBtn.classList.toggle("hidden", state.isCalibrating || !done);
+  confirmBtn.innerHTML = `<i data-lucide="check-circle-2"></i><span>${nextLabels[state.subStage]}</span>`;
+  rerunBtn.classList.toggle("hidden", state.isCalibrating || !done);
+  renderIcons();
+}
+
+function setCalibratingUi(running) {
+  document.getElementById("btnEmergencyStop").classList.toggle("hidden", !running);
+  document.getElementById("btnMarkAnnoyed").disabled = !running;
+  document.getElementById("btnBackTo2").disabled = running;
+  updateStageButtons();
+}
+
+document.querySelectorAll(".pipe-node").forEach(btn => {
+  btn.addEventListener("click", () => {
+    if (state.isCalibrating) return;
+    const target = Number(btn.dataset.substage);
+    if (target > state.completedStage + 1) {
+      showToast(`请先完成阶段 3-${state.completedStage + 1}`, "error");
+      return;
+    }
+    setSubStage(target);
+  });
+});
+
 document.querySelectorAll("#speedSegment .seg-btn").forEach(btn => {
   btn.addEventListener("click", () => {
+    if (state.isCalibrating) return;
     document.querySelectorAll("#speedSegment .seg-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     state.speedMode = btn.dataset.speed;
   });
 });
 
-document.getElementById("btnStartCal").addEventListener("click", e => {
-  runButtonAction(e.currentTarget, async () => {
-    liveChart.reset();
-    const res = await rpc("startCalibration", { speedMode: state.speedMode });
+async function launchCurrentSubstage(btn) {
+  const s = state.subStage;
+  await runButtonAction(btn, async () => {
+    if (s >= 2) liveChart.reset();
+    const action = s === 1 ? "runStage1" : s === 2 ? "runStage2" : "runStage3";
+    const res = await rpc(action, { speedMode: state.speedMode, placements: state.placements });
     state.isCalibrating = true;
     setCalibratingUi(true);
-    setPipelineStage(1);
     setDot("dotStep3", "active");
     return res;
   }, {
     busyText: "启动中...",
-    errorTitle: "无法开始测算"
+    errorTitle: `无法启动阶段 3-${s}`
   }).catch(() => {});
+}
+
+document.getElementById("btnRunSubstage").addEventListener("click", e => launchCurrentSubstage(e.currentTarget));
+document.getElementById("btnRerunSubstage").addEventListener("click", e => launchCurrentSubstage(e.currentTarget));
+
+document.getElementById("btnConfirmNextSubstage").addEventListener("click", () => {
+  if (state.subStage === 1) {
+    setSubStage(2);
+  } else if (state.subStage === 2) {
+    setSubStage(3);
+  } else {
+    goStep(4);
+    applyPresetUi("Balanced", false);
+    if (state.currentOpt) renderOptimizationResult(state.currentOpt);
+  }
 });
 
 document.getElementById("btnEmergencyStop").addEventListener("click", e => {
@@ -586,27 +845,13 @@ document.getElementById("btnMarkAnnoyed").addEventListener("click", e => {
   }).catch(() => {});
 });
 
-function setCalibratingUi(running) {
-  document.getElementById("btnStartCal").classList.toggle("hidden", running);
-  document.getElementById("btnEmergencyStop").classList.toggle("hidden", !running);
-  document.getElementById("btnMarkAnnoyed").disabled = !running;
-  document.getElementById("btnBackTo2").disabled = running;
-}
-
-function setPipelineStage(stageNum) {
-  [1, 2, 3].forEach(i => {
-    const el = document.getElementById(`pipe${i}`);
-    el.classList.toggle("active", i === stageNum);
-    el.classList.toggle("done", i < stageNum);
-  });
-}
+window.addEventListener("keydown", ev => {
+  if (ev.key === "Escape" && state.isCalibrating) {
+    rpc("stopCalibration").catch(() => {});
+  }
+});
 
 function updateCalibrationProgress(ev) {
-  const st = ev.stage || "";
-  if (st.includes("1/3")) setPipelineStage(1);
-  else if (st.includes("2/3")) setPipelineStage(2);
-  else if (st.includes("3/3")) setPipelineStage(3);
-
   document.getElementById("calStatusMsg").textContent = ev.message || "";
   document.getElementById("calPercentText").textContent = `${Math.round(ev.overallPercent || 0)}%`;
   document.getElementById("calProgressFill").style.width = `${ev.overallPercent || 0}%`;
@@ -618,22 +863,179 @@ function updateCalibrationProgress(ev) {
     renderIcons();
   }
 
+  const prevSweep = state.activeSweepingFanId;
+  state.activeSweepingFanId = ev.activeFanId || null;
+
   const s = ev.telemetry;
   if (s) {
-    const cpuW = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)}W` : "--W";
-    const gpuW = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)}W` : "--W";
-    const gpuHot = s.gpuHotspotC > 1 ? `(${s.gpuHotspotC.toFixed(0)}°)` : "";
-    const rawDbStr = (s.audioDbfsA && s.audioDbfsA > -69.5) ? ` · ${s.audioDbfsA.toFixed(1)} dBFS` : "";
+    document.getElementById("kpiCpuTemp").innerHTML = `${s.cpuTempC.toFixed(1)} <small>°C</small>`;
+    document.getElementById("kpiCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("kpiGpuTemp").innerHTML = `${s.gpuTempC.toFixed(1)} <small>°C</small>`;
+    document.getElementById("kpiGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("kpiNoise").innerHTML = `+${(s.audioDeltaDba || 0).toFixed(1)} <small>dBA</small>`;
 
-    document.getElementById("kpiCpu").textContent = `${s.cpuTempC.toFixed(1)}°C / ${Math.round(s.cpuClockMhz)} MHz / ${cpuW}`;
-    document.getElementById("kpiGpu").textContent = `${s.gpuTempC.toFixed(1)}°C${gpuHot} / ${Math.round(s.gpuClockMhz)} MHz / ${gpuW}`;
-    document.getElementById("kpiNoise").textContent = s.audioTonalityDb >= 8
-      ? `+${s.audioDeltaDba.toFixed(1)} dBA · 共振 ${Math.round(s.audioPeakHz)}Hz`
-      : `+${s.audioDeltaDba.toFixed(1)} dBA${rawDbStr}`;
-    document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)}°C`;
-    document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)}°C`;
-    liveChart.push(s.cpuTempC, s.gpuTempC, s.audioDeltaDba);
+    document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)} °C`;
+    document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)} °C`;
+
+    if (s.fanRpms) updateLiveRotors(s.fanRpms);
+    if (ev.activeFanId) state.fanDba[ev.activeFanId] = s.audioDeltaDba || 0;
+
+    if (state.subStage >= 2) liveChart.push(s.cpuTempC, s.gpuTempC, s.audioDeltaDba || 0);
   }
+
+  // Show live drag-and-drop prompt banner during Stage 3-1 sweeping
+  const banner = document.getElementById("sweepPromptBanner");
+  if (ev.stageIndex === 1 && ev.activeFanId) {
+    const curRpm = s?.fanRpms?.[ev.activeFanId] ?? state.fanRpms[ev.activeFanId] ?? 0;
+    const curDb = s?.audioDeltaDba ?? 0;
+    document.getElementById("sweepPromptTitle").textContent =
+      `正在扫频 ${ev.activeFanName || ""}（${Math.round(ev.activeFanPercent || 0)}%）— 听声辨位后请直接拖入左侧机箱对应位置`;
+    document.getElementById("sweepPromptRpm").textContent = `${Math.round(curRpm)} RPM`;
+    document.getElementById("sweepPromptDb").textContent = `+${curDb.toFixed(1)} dBA`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+
+  if (prevSweep !== state.activeSweepingFanId) {
+    renderChassisAndDock();
+  }
+}
+
+function handleStageCompleted(data) {
+  state.isCalibrating = false;
+  state.activeSweepingFanId = null;
+  document.getElementById("sweepPromptBanner").classList.add("hidden");
+
+  if (data.fans) state.fans = data.fans.filter(f => !f.isHidden);
+  if (data.profile) {
+    state.profile = data.profile;
+    state.completedStage = Math.max(state.completedStage, data.stage || data.profile.completedStage || 0);
+    // Sync placements from backend (including auto-detected Pump!)
+    (data.profile.fanAcoustics || []).forEach(ac => {
+      if (ac.placement && ac.placement !== "Unassigned") state.placements[ac.fanId] = ac.placement;
+      state.fanDba[ac.fanId] = ac.maxDeltaDba || 0;
+    });
+  }
+
+  setCalibratingUi(false);
+  renderFanList(state.fans);
+  renderChassisAndDock();
+
+  if (data.stage === 1) {
+    document.getElementById("stage1StatusBadge").className = "status-pill ok";
+    document.getElementById("stage1StatusBadge").textContent = "已保存";
+    renderStage1Report(state.profile);
+    const pumps = (state.profile.fanAcoustics || []).filter(a => a.suspectedPump || a.placement === "Pump");
+    const pumpHint = pumps.length > 0
+      ? `系统已通过声学/热特征自动识别水泵「${pumps.map(p => p.fanName).join("、")}」并锁定 100%。`
+      : "请核对各风扇在机箱图中的位置，并将水泵拖入「水泵」区锁定 100%。";
+    showResultDialog("ok", "阶段 3-1 声学扫频完成", `${pumpHint} 确认无误后点击右下角按钮进入烤机散热测试。`, false);
+  } else if (data.stage === 2) {
+    renderStage2Report(state.profile);
+    showResultDialog("ok", "阶段 3-2 烤机散热完成", "已保存全部风扇散热效率与满载功耗掉频模型，请审阅指标卡后进入阶段 3-3。", false);
+  } else if (data.stage === 3) {
+    state.currentOpt = data.defaultResult;
+    setDot("dotStep3", "ok");
+    setDot("dotStep4", "ok");
+    renderStage3Report(state.profile);
+    showResultDialog("ok", "全部测算完成", "三阶段标定已完整保存并生成安静、均衡、性能三档曲线，点击右下角进入曲线页。", false);
+  }
+
+  setSubStage(data.stage);
+}
+
+function renderStage1Report(profile) {
+  const host = document.getElementById("stage1ReportHost");
+  if (!profile || !profile.fanAcoustics?.length) { host.classList.add("hidden"); return; }
+
+  const cards = profile.fanAcoustics.map(ac => {
+    const isPump = ac.suspectedPump || ac.placement === "Pump" || ac.isLocked;
+    const maxRpm = ac.points?.length ? Math.max(...ac.points.map(p => p.rpm)) : 0;
+    return `
+      <div class="mcard ${isPump ? "mcard-warn" : "mcard-ok"}">
+        <div class="mcard-label"><i data-lucide="${isPump ? "droplets" : "fan"}"></i><span class="trunc">${escapeHtml(ac.fanName)}</span></div>
+        <div class="mcard-val mono">${isPump ? "水泵锁定" : `+${(ac.maxDeltaDba || 0).toFixed(1)}`} <small>${isPump ? "100%" : "dBA"}</small></div>
+        <div class="mcard-label"><span>最高 ${Math.round(maxRpm)} RPM</span></div>
+      </div>`;
+  }).join("");
+
+  host.innerHTML = `
+    <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-1 声学分析结果（已自动保存）</span></div>
+    <div class="report-grid">
+      <div class="mcard">
+        <div class="mcard-label"><i data-lucide="volume-1"></i><span>环境底噪</span></div>
+        <div class="mcard-val mono">${(profile.ambientDbfsA || 0).toFixed(1)} <small>dBFS</small></div>
+      </div>
+      ${cards}
+    </div>`;
+  host.classList.remove("hidden");
+  renderIcons();
+}
+
+function renderStage2Report(profile) {
+  const host = document.getElementById("stage2ReportHost");
+  if (!profile || !profile.fanSensitivities?.length) { host.classList.add("hidden"); return; }
+
+  const sensCards = profile.fanSensitivities.map(s => `
+    <div class="mcard mcard-ok">
+      <div class="mcard-label"><i data-lucide="wind"></i><span class="trunc">${escapeHtml(s.fanName)}</span></div>
+      <div class="mcard-val mono">-${Math.max(s.cpuCoolingDegPer10Pct, s.gpuCoolingDegPer10Pct).toFixed(2)} <small>°C/10%</small></div>
+      <div class="mcard-label"><span>主导：${s.dominantSource}</span></div>
+    </div>`).join("");
+
+  host.innerHTML = `
+    <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-2 满载散热报告（已自动保存）</span></div>
+    <div class="report-grid">
+      <div class="mcard">
+        <div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 基准满载</span></div>
+        <div class="mcard-val mono">${(profile.baseCpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></div>
+      </div>
+      <div class="mcard">
+        <div class="mcard-label"><i data-lucide="monitor"></i><span>GPU 基准满载</span></div>
+        <div class="mcard-val mono">${(profile.baseGpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></div>
+      </div>
+      <div class="mcard">
+        <div class="mcard-label"><i data-lucide="gauge"></i><span>CPU 峰值频率</span></div>
+        <div class="mcard-val mono">${Math.round(profile.peakCpuClockMhz || 0)} <small>MHz</small></div>
+      </div>
+      <div class="mcard">
+        <div class="mcard-label"><i data-lucide="gauge"></i><span>GPU 峰值频率</span></div>
+        <div class="mcard-val mono">${Math.round(profile.peakGpuClockMhz || 0)} <small>MHz</small></div>
+      </div>
+      ${sensCards}
+    </div>`;
+  host.classList.remove("hidden");
+  renderIcons();
+}
+
+function renderStage3Report(profile) {
+  const host = document.getElementById("stage3ReportHost");
+  const d = profile?.dynamicProfile;
+  if (!d) { host.classList.add("hidden"); return; }
+
+  host.innerHTML = `
+    <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-3 动态滞回与延时参数（已保存档案）</span></div>
+    <div class="report-grid">
+      <div class="mcard mcard-ok">
+        <div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 瞬态振幅</span></div>
+        <div class="mcard-val mono">${d.cpuSpikeAmplitudeC.toFixed(1)} <small>°C</small></div>
+      </div>
+      <div class="mcard mcard-ok">
+        <div class="mcard-label"><i data-lucide="waves"></i><span>CPU 推荐滞回</span></div>
+        <div class="mcard-val mono">±${d.recommendedCpuHysteresisC.toFixed(1)} <small>°C</small></div>
+      </div>
+      <div class="mcard mcard-ok">
+        <div class="mcard-label"><i data-lucide="timer"></i><span>CPU 升速延时</span></div>
+        <div class="mcard-val mono">${d.recommendedCpuResponseUpSec} <small>秒</small></div>
+      </div>
+      <div class="mcard mcard-ok">
+        <div class="mcard-label"><i data-lucide="timer"></i><span>GPU 升速延时</span></div>
+        <div class="mcard-val mono">${d.recommendedGpuResponseUpSec} <small>秒</small></div>
+      </div>
+    </div>`;
+  host.classList.remove("hidden");
+  renderIcons();
 }
 
 // ==================== Step 4: Curves & Export ====================
@@ -703,11 +1105,11 @@ async function solveNow(overrideSliders) {
 
 function renderOptimizationResult(opt) {
   if (!opt) return;
-  document.getElementById("outTemp").textContent =
-    `${opt.estimatedFullLoadCpuTempC.toFixed(0)}°C / ${opt.estimatedFullLoadGpuTempC.toFixed(0)}°C`;
-  document.getElementById("outNoise").textContent = `+${opt.estimatedFullLoadDeltaDba.toFixed(1)} dBA`;
-  document.getElementById("outClock").textContent =
-    `${opt.estimatedCpuClockRetentionPct.toFixed(0)}% / ${opt.estimatedGpuClockRetentionPct.toFixed(0)}%`;
+  document.getElementById("outCpuTemp").innerHTML = `${opt.estimatedFullLoadCpuTempC.toFixed(0)} <small>°C</small>`;
+  document.getElementById("outGpuTemp").innerHTML = `${opt.estimatedFullLoadGpuTempC.toFixed(0)} <small>°C</small>`;
+  document.getElementById("outNoise").innerHTML = `+${opt.estimatedFullLoadDeltaDba.toFixed(1)} <small>dBA</small>`;
+  const avgClockRet = (opt.estimatedCpuClockRetentionPct + opt.estimatedGpuClockRetentionPct) / 2;
+  document.getElementById("outClock").innerHTML = `${avgClockRet.toFixed(0)} <small>%</small>`;
 
   const plans = opt.fanPlans || [];
   if (!state.selectedFanId || !plans.some(p => p.fanId === state.selectedFanId)) {
@@ -718,9 +1120,7 @@ function renderOptimizationResult(opt) {
   const listEl = document.getElementById("fanPlanList");
   listEl.innerHTML = plans.map(p => {
     const iconName = p.isLockedPump ? "droplets" : p.role === "GpuFan" ? "monitor" : "fan";
-    const sub = p.isLockedPump
-      ? "锁定 100%"
-      : `${Math.round(p.targetIdlePercent)}% → ${Math.round(p.targetLoadPercent)}% · ${p.curveType}`;
+    const sub = p.isLockedPump ? "锁定 100%" : `${Math.round(p.targetIdlePercent)}% → ${Math.round(p.targetLoadPercent)}%`;
     const hasAvoid = (p.avoidBands || []).length > 0;
 
     return `
@@ -762,7 +1162,8 @@ function renderSelectedPlanDetail(plan) {
   if (c0) {
     chips.push(`<span class="status-pill"><i data-lucide="thermometer"></i><span>${escapeHtml(c0.tempSensorName || "主热源")}</span></span>`);
     chips.push(`<span class="status-pill"><i data-lucide="waves"></i><span>滞回 ±${c0.hysteresisUpC}°C</span></span>`);
-    chips.push(`<span class="status-pill"><i data-lucide="timer"></i><span>延时 ${c0.responseTimeUpSec}s / ${c0.responseTimeDownSec}s</span></span>`);
+    chips.push(`<span class="status-pill"><i data-lucide="timer"></i><span>升速 ${c0.responseTimeUpSec}s</span></span>`);
+    chips.push(`<span class="status-pill"><i data-lucide="timer-reset"></i><span>降速 ${c0.responseTimeDownSec}s</span></span>`);
   }
   if ((plan.avoidBands || []).length > 0) {
     const band = plan.avoidBands[0];
@@ -805,8 +1206,8 @@ document.getElementById("btnOpenTable").addEventListener("click", () => {
   if (!state.currentOpt) return;
   const rows = state.currentOpt.fanPlans.map(p => {
     const c = p.curves && p.curves[0];
-    const pts = c ? c.points.map(x => `${x.tempC}°C→${x.percent}%`).join(" / ") : `${Math.round(p.flatPercent)}%`;
-    const dyn = c ? `±${c.hysteresisUpC}°C · ${c.responseTimeUpSec}s/${c.responseTimeDownSec}s` : "-";
+    const pts = c ? c.points.map(x => `${x.tempC}°C → ${x.percent}%`).join("，") : `${Math.round(p.flatPercent)}%`;
+    const dyn = c ? `±${c.hysteresisUpC}°C，升${c.responseTimeUpSec}s 降${c.responseTimeDownSec}s` : "-";
     return `<tr>
       <td><strong>${escapeHtml(p.fanName)}</strong></td>
       <td>${escapeHtml(p.curveType)}</td>
@@ -817,7 +1218,7 @@ document.getElementById("btnOpenTable").addEventListener("click", () => {
 
   document.getElementById("tableModalBody").innerHTML = `
     <table class="param-table">
-      <thead><tr><th>通道</th><th>类型</th><th>温度 → 转速点</th><th>滞回 / 延时</th></tr></thead>
+      <thead><tr><th>通道</th><th>类型</th><th>温度转速点</th><th>滞回延时</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
   document.getElementById("tableModal").classList.remove("hidden");
@@ -842,7 +1243,7 @@ document.getElementById("btnRescan").addEventListener("click", e => {
     busyText: "扫描中...",
     successTitle: "硬件扫描完成",
     errorTitle: "扫描失败",
-    onSuccess: r => `发现 ${r.fans.filter(f => !f.isHidden).length} 组可用风扇通道、${r.tempSensors.length} 个有效温度点${r.adlxActive ? "，AMD ADLX 已激活" : ""}。`
+    onSuccess: r => `发现 ${r.fans.filter(f => !f.isHidden).length} 组可用风扇通道，${r.tempSensors.length} 个有效温度点。`
   }).catch(() => {});
 });
 
@@ -876,10 +1277,15 @@ document.getElementById("btnCloseModal").addEventListener("click", () => documen
 
 document.getElementById("btnNextTo2").addEventListener("click", () => goStep(2));
 document.getElementById("btnBackTo1").addEventListener("click", () => goStep(1));
-document.getElementById("btnNextTo3").addEventListener("click", () => goStep(3));
+document.getElementById("btnNextTo3").addEventListener("click", () => {
+  if (!state.audioConnected) {
+    showResultDialog("warn", "尚未连接收音设备", "请先连接手机或电脑麦克风，确认顶部「已连接收音设备」亮绿后再进入测算。", false);
+    return;
+  }
+  goStep(3);
+});
 document.getElementById("btnBackTo2").addEventListener("click", () => goStep(2));
 document.getElementById("btnBackTo3").addEventListener("click", () => goStep(3));
-document.getElementById("btnGoResults").addEventListener("click", () => goStep(4));
 
 document.getElementById("btnLoadSaved").addEventListener("click", () => {
   if (state.profile && state.currentOpt) {
@@ -905,11 +1311,13 @@ function escapeHtml(s) {
 
 window.addEventListener("resize", () => {
   if (state.step === 4 && state.currentOpt) curveChart.render(getSelectedPlan());
-  if (state.step === 3) liveChart.draw();
+  if (state.step === 3 && state.subStage >= 2) liveChart.draw();
 });
 
 (async function init() {
   renderIcons();
+  initChassisDropZones();
+
   const savedRelay = localStorage.getItem("autofan_relay_url");
   if (savedRelay) document.getElementById("cloudRelayInput").value = savedRelay;
 
@@ -921,12 +1329,22 @@ window.addEventListener("resize", () => {
 
   try {
     const saved = await rpc("getSavedProfile");
-    if (saved && saved.hasProfile) {
+    if (saved && saved.profile) {
       state.profile = saved.profile;
-      state.currentOpt = saved.defaultResult;
-      setDot("dotStep4", "ok");
-      document.getElementById("btnLoadSaved").classList.remove("hidden");
-      document.getElementById("btnGoResults").classList.remove("hidden");
+      state.completedStage = saved.completedStage || saved.profile.completedStage || 0;
+      (saved.profile.fanAcoustics || []).forEach(ac => {
+        if (ac.placement && ac.placement !== "Unassigned") state.placements[ac.fanId] = ac.placement;
+      });
+      if (state.completedStage >= 1) renderStage1Report(state.profile);
+      if (state.completedStage >= 2) renderStage2Report(state.profile);
+      if (state.completedStage >= 3) {
+        state.currentOpt = saved.defaultResult;
+        renderStage3Report(state.profile);
+        setDot("dotStep4", "ok");
+        document.getElementById("btnLoadSaved").classList.remove("hidden");
+      }
+      renderChassisAndDock();
+      updateStageButtons();
     }
   } catch { }
 })();

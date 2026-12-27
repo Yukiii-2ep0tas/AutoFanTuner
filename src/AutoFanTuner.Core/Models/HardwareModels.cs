@@ -20,6 +20,18 @@ public enum FanRole
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum FanPlacement
+{
+    Unassigned,
+    Top,
+    Front,
+    Rear,
+    Bottom,
+    Gpu,
+    Pump
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TempSensorCategory
 {
     Cpu,
@@ -40,6 +52,7 @@ public sealed class FanControlChannel
     public string Name { get; set; } = string.Empty;
     public string HardwareName { get; set; } = string.Empty;
     public FanRole Role { get; set; } = FanRole.Unknown;
+    public FanPlacement Placement { get; set; } = FanPlacement.Unassigned;
     public bool IsLocked { get; set; }
     public string? LockReason { get; set; }
     public bool IsHidden { get; set; }
