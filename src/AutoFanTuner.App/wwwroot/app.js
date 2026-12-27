@@ -623,13 +623,13 @@ function updateCalibrationProgress(ev) {
     const cpuW = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)}W` : "--W";
     const gpuW = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)}W` : "--W";
     const gpuHot = s.gpuHotspotC > 1 ? `(${s.gpuHotspotC.toFixed(0)}°)` : "";
-    const boardT = s.vrmOrBoardTempC > 1 ? ` / ${s.vrmOrBoardTempC.toFixed(0)}°C` : "";
+    const rawDbStr = (s.audioDbfsA && s.audioDbfsA > -69.5) ? ` · ${s.audioDbfsA.toFixed(1)} dBFS` : "";
 
     document.getElementById("kpiCpu").textContent = `${s.cpuTempC.toFixed(1)}°C / ${Math.round(s.cpuClockMhz)} MHz / ${cpuW}`;
     document.getElementById("kpiGpu").textContent = `${s.gpuTempC.toFixed(1)}°C${gpuHot} / ${Math.round(s.gpuClockMhz)} MHz / ${gpuW}`;
     document.getElementById("kpiNoise").textContent = s.audioTonalityDb >= 8
       ? `+${s.audioDeltaDba.toFixed(1)} dBA · 共振 ${Math.round(s.audioPeakHz)}Hz`
-      : `+${s.audioDeltaDba.toFixed(1)} dBA${boardT}`;
+      : `+${s.audioDeltaDba.toFixed(1)} dBA${rawDbStr}`;
     document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)}°C`;
     document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)}°C`;
     liveChart.push(s.cpuTempC, s.gpuTempC, s.audioDeltaDba);

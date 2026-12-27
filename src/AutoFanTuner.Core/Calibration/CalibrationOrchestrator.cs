@@ -44,6 +44,8 @@ public sealed class CalibrationOrchestrator
 
     private string? _currentlySweepingFanId;
     private double _currentlySweepingPercent;
+    private double _ambientDbfsA = -55.0;
+    private bool _hasAmbientBaseline;
     private readonly Dictionary<string, double> _userAnnoyanceMarks = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<CalibrationProgressEvent>? ProgressUpdated;
@@ -138,6 +140,8 @@ public sealed class CalibrationOrchestrator
         CancellationToken ct)
     {
         _userAnnoyanceMarks.Clear();
+        _hasAmbientBaseline = false;
+        _ambientDbfsA = -55.0;
         var allFans = _hw.GetFans().Where(f => !f.IsHidden && f.IsAvailable).ToList();
         var controllableFans = allFans.Where(f => !f.IsLocked && !f.IsReadOnlyObservation).ToList();
         var readOnlyFans = allFans.Where(f => !f.IsLocked && f.IsReadOnlyObservation).ToList();
@@ -172,6 +176,8 @@ public sealed class CalibrationOrchestrator
 
             Emit("阶段 1/3 · 声学扫频", "正在采集房间环境底噪...", 5, idleSnap, "底噪采集中");
             profile.AmbientDbfsA = Math.Round(await SampleAudioOnlyDbfsAsync(2400, "采集环境底噪", 5, ct), 2);
+            _ambientDbfsA = profile.AmbientDbfsA;
+            _hasAmbientBaseline = true;
             _log.Info("Calibration", $"待机基准: Ambient={profile.AmbientDbfsA:F1} dBFS(A), CPU={profile.BaseCpuIdleC}°C ({idleCpuPowerW:F1}W), GPU={profile.BaseGpuIdleC}°C ({idleGpuPowerW:F1}W)");
 
             foreach (var locked in allFans.Where(f => f.IsLocked))
@@ -249,6 +255,13 @@ public sealed class CalibrationOrchestrator
                         TonalityDb = Math.Round(tonality, 2),
                         IsResonant = isResonant
                     });
+
+                    settledSnap.AudioDbfsA = Math.Round(avgDb, 2);
+                    settledSnap.AudioDeltaDba = Math.Round(deltaDba, 2);
+                    settledSnap.AudioPeakHz = Math.Round(peakHz, 1);
+                    settledSnap.AudioTonalityDb = Math.Round(tonality, 2);
+
+                    _log.Info("Stage1", $"  [{fan.Name}] {pct:F0}% ({rpm:F0} RPM): {avgDb:F1} dBFS(A), +{deltaDba:F1} dBA, Peak={peakHz:F0}Hz (Ton={tonality:F1}dB)");
 
                     Emit("阶段 1/3 · 声学扫频",
                         $"[{fan.Name}] {pct:F0}% · {rpm:F0} RPM · +{deltaDba:F1} dBA{(isResonant ? $" · 共振 {peakHz:F0}Hz" : "")}",
@@ -430,7 +443,8 @@ public sealed class CalibrationOrchestrator
         double progressPct,
         CancellationToken ct)
     {
-        var beforeSnap = ReadAugmentedSnapshot(0);
+        double ambRef = _hasAmbientBaseline ? _ambientDbfsA : double.NaN;
+        var beforeSnap = ReadAugmentedSnapshot(ambRef);
         var prevCmds = watchedFans.ToDictionary(f => f.Id, f => f.CurrentPercent);
         var startRpms = watchedFans.ToDictionary(f => f.Id, f => beforeSnap.FanRpms.TryGetValue(f.Id, out var r) ? r : f.CurrentRpm);
 
@@ -439,7 +453,7 @@ public sealed class CalibrationOrchestrator
         if (_fastSimulationTiming)
         {
             await Task.Delay(50, ct);
-            return ReadAugmentedSnapshot(0);
+            return ReadAugmentedSnapshot(ambRef);
         }
 
         // Wait initial PWM + driver response delay
@@ -447,12 +461,12 @@ public sealed class CalibrationOrchestrator
 
         var sw = Stopwatch.StartNew();
         var history = watchedFans.ToDictionary(f => f.Id, _ => new Queue<double>());
-        TelemetrySnapshot snap = ReadAugmentedSnapshot(0);
+        TelemetrySnapshot snap = ReadAugmentedSnapshot(ambRef);
 
         while (sw.ElapsedMilliseconds < 9500)
         {
             ct.ThrowIfCancellationRequested();
-            snap = ReadAugmentedSnapshot(0);
+            snap = ReadAugmentedSnapshot(ambRef);
             CheckWatchdogOrThrow(snap);
 
             bool allSettled = true;
@@ -536,7 +550,7 @@ public sealed class CalibrationOrchestrator
         {
             ct.ThrowIfCancellationRequested();
             await Task.Delay(800, ct);
-            var snap = ReadAugmentedSnapshot(0);
+            var snap = ReadAugmentedSnapshot(_hasAmbientBaseline ? _ambientDbfsA : double.NaN);
             CheckWatchdogOrThrow(snap);
 
             double curW = isGpu ? snap.GpuPowerW : snap.CpuPowerW;
@@ -1082,7 +1096,7 @@ public sealed class CalibrationOrchestrator
         {
             var a = _audio.LatestSample;
             snap.AudioDbfsA = a.DbfsA;
-            snap.AudioDeltaDba = Math.Max(0, a.DbfsA - ambientDbfs);
+            snap.AudioDeltaDba = double.IsNaN(ambientDbfs) ? 0.0 : Math.Max(0, a.DbfsA - ambientDbfs);
             snap.AudioPeakHz = a.PeakFrequencyHz;
             snap.AudioTonalityDb = a.TonalityProminenceDb;
         }
