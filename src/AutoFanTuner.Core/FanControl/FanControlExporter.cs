@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using AutoFanTuner.Core.Models;
+using AutoFanTuner.Core.Optimization;
 
 namespace AutoFanTuner.Core.FanControl;
 
@@ -51,7 +52,15 @@ public sealed class FanControlExporter
             }
         }
 
-        // Add newly generated curves
+        var acousticById = profile.FanAcoustics
+            .GroupBy(f => f.FanId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var acousticByFcId = profile.FanAcoustics
+            .Where(f => !string.IsNullOrWhiteSpace(f.FanControlId))
+            .GroupBy(f => f.FanControlId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        // Add newly generated curves (with belt-and-suspenders anti-stall non-zero floor)
         foreach (var plan in optimization.FanPlans)
         {
             if (plan.IsLockedPump)
@@ -63,24 +72,30 @@ public sealed class FanControlExporter
                 {
                     curvesArray.Add(BuildFlatCurveNode(plan.PrimaryCurveName, plan.FlatPercent));
                 }
-                EnsureControlUpdated(controlsArray, plan, updateCurveBinding: !hasCurveInBase);
+                EnsureControlUpdated(controlsArray, plan, updateCurveBinding: !hasCurveInBase, minPercentFloor: 0);
                 continue;
             }
 
+            FanAcousticProfile? fanAc = null;
+            if (!acousticById.TryGetValue(plan.FanId, out fanAc) && !string.IsNullOrWhiteSpace(plan.FanControlId))
+                acousticByFcId.TryGetValue(plan.FanControlId, out fanAc);
+
+            double minFloor = ResolveAntiStallFloor(plan, fanAc);
+
             if (plan.CurveType == ExportedCurveType.Flat)
             {
-                curvesArray.Add(BuildFlatCurveNode(plan.PrimaryCurveName, plan.FlatPercent));
+                curvesArray.Add(BuildFlatCurveNode(plan.PrimaryCurveName, Math.Max(plan.FlatPercent, minFloor)));
             }
             else if (plan.CurveType == ExportedCurveType.Graph && plan.Curves.Count > 0)
             {
-                curvesArray.Add(BuildGraphCurveNode(plan.Curves[0]));
+                curvesArray.Add(BuildGraphCurveNode(plan.Curves[0], minFloor));
             }
             else if (plan.CurveType == ExportedCurveType.Mix && plan.Curves.Count >= 2)
             {
                 var mixRefs = new JsonArray();
                 foreach (var sub in plan.Curves)
                 {
-                    curvesArray.Add(BuildGraphCurveNode(sub));
+                    curvesArray.Add(BuildGraphCurveNode(sub, minFloor));
                     mixRefs.Add(new JsonObject { ["Name"] = sub.CurveName });
                 }
 
@@ -94,7 +109,7 @@ public sealed class FanControlExporter
                 });
             }
 
-            EnsureControlUpdated(controlsArray, plan, updateCurveBinding: true);
+            EnsureControlUpdated(controlsArray, plan, updateCurveBinding: true, minPercentFloor: minFloor);
         }
 
         // Ensure temperature sensors & fan sensors exist (including any motherboard sensors bound by v4.0 Board curves)
@@ -264,16 +279,32 @@ public sealed class FanControlExporter
         ["Percent"] = Math.Round(Math.Clamp(percent, 0, 100), 1)
     };
 
-    private static JsonObject BuildGraphCurveNode(FittedCurveSpec curve)
+    private static double ResolveAntiStallFloor(FanOptimizationPlan plan, FanAcousticProfile? fanAc)
+    {
+        double hardMin = plan.Role == FanRole.GpuFan ? 25.0 : 10.0;
+        double floor = fanAc != null
+            ? AcousticThermalSolver.ComputeNonZeroFloorPercent(fanAc)
+            : Math.Max(hardMin, plan.StartPercent > 0 ? plan.StartPercent + 5.0 : hardMin);
+
+        if (plan.TargetIdlePercent > 0)
+            floor = Math.Max(floor, plan.TargetIdlePercent);
+
+        return Math.Round(Math.Clamp(floor, hardMin, 45.0), 1);
+    }
+
+    private static JsonObject BuildGraphCurveNode(FittedCurveSpec curve, double minPercentFloor)
     {
         var pointsArray = new JsonArray();
+        double prevPct = minPercentFloor;
         foreach (var pt in curve.Points.OrderBy(p => p.TempC))
         {
+            double pct = Math.Clamp(Math.Max(pt.Percent, prevPct), minPercentFloor, 100.0);
+            prevPct = pct;
             var str = string.Format(
                 CultureInfo.InvariantCulture,
                 "{0:0.##},{1:0.##}",
                 pt.TempC,
-                Math.Clamp(pt.Percent, 0, 100));
+                Math.Round(pct, 1));
             pointsArray.Add(str);
         }
 
@@ -300,7 +331,11 @@ public sealed class FanControlExporter
         };
     }
 
-    private static void EnsureControlUpdated(JsonArray controlsArray, FanOptimizationPlan plan, bool updateCurveBinding)
+    private static void EnsureControlUpdated(
+        JsonArray controlsArray,
+        FanOptimizationPlan plan,
+        bool updateCurveBinding,
+        double minPercentFloor)
     {
         JsonObject? existing = null;
         foreach (var item in controlsArray)
@@ -312,6 +347,8 @@ public sealed class FanControlExporter
                 break;
             }
         }
+
+        int minFloorInt = plan.IsLockedPump ? 0 : (int)Math.Clamp(Math.Ceiling(minPercentFloor), 10, 45);
 
         if (existing == null)
         {
@@ -326,7 +363,7 @@ public sealed class FanControlExporter
                 ["PairedFanSensor"] = new JsonObject { ["Identifier"] = DeriveFanSensorId(plan.FanControlId) },
                 ["SelectedStart"] = Math.Round(plan.StartPercent),
                 ["SelectedStop"] = Math.Round(plan.StopPercent),
-                ["MinimumPercent"] = 0,
+                ["MinimumPercent"] = minFloorInt,
                 ["SelectedCommandStepUp"] = 8,
                 ["SelectedCommandStepDown"] = 8,
                 ["ManualControlValue"] = 50,
@@ -344,10 +381,26 @@ public sealed class FanControlExporter
         existing["ManualControl"] = false;
         existing["SelectedFanCurve"] = new JsonObject { ["Name"] = plan.PrimaryCurveName };
 
-        if (plan.StartPercent > 0)
-            existing["SelectedStart"] = (int)Math.Round(plan.StartPercent);
-        if (plan.StopPercent > 0)
-            existing["SelectedStop"] = (int)Math.Round(plan.StopPercent);
+        if (!plan.IsLockedPump)
+        {
+            // Anti-stall hardware floor: enforce MinimumPercent in FanControl and keep Start/Stop strictly below it
+            existing["MinimumPercent"] = minFloorInt;
+            int safeStart = plan.StartPercent > 0
+                ? Math.Min((int)Math.Round(plan.StartPercent), Math.Max(0, minFloorInt - 1))
+                : 0;
+            int safeStop = plan.StopPercent > 0
+                ? Math.Min((int)Math.Round(plan.StopPercent), Math.Max(0, safeStart > 0 ? safeStart - 1 : minFloorInt - 2))
+                : 0;
+            existing["SelectedStart"] = safeStart;
+            existing["SelectedStop"] = safeStop;
+        }
+        else
+        {
+            if (plan.StartPercent > 0)
+                existing["SelectedStart"] = (int)Math.Round(plan.StartPercent);
+            if (plan.StopPercent > 0)
+                existing["SelectedStop"] = (int)Math.Round(plan.StopPercent);
+        }
 
         if (plan.CalibrationPairs.Count > 0)
         {

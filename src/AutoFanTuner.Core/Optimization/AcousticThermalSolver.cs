@@ -26,21 +26,20 @@ public sealed class AcousticThermalSolver
         // 1. Solve optimal full-load fan speed vector using marginal cooling-per-dB greedy coordinate ascent
         var loadSpeeds = OptimizeLoadVector(profile, unlocked, sensMap, prefs, noiseTol, maxTotalDeltaDba, targetCpuLoadTemp, targetGpuLoadTemp, perfTol);
 
-        // 2. Solve quiet idle speeds (respecting hardware Start/Stop characteristics)
+        // 2. Solve quiet idle speeds with global anti-stall floor (never drop to 0 RPM)
         var idleSpeeds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         foreach (var fan in unlocked)
         {
-            double idlePct = fan.ZeroRpmCapable && noiseTol < 0.65
-                ? 0.0
-                : Math.Max(fan.MinEffectivePercent, fan.Role == FanRole.GpuFan ? 25.0 : 20.0);
+            double minSpinFloor = ComputeNonZeroFloorPercent(fan);
+            double idlePct = noiseTol < 0.65
+                ? minSpinFloor
+                : Math.Max(minSpinFloor, fan.Role == FanRole.GpuFan ? 25.0 : 15.0);
 
-            while (idlePct > 0 && fan.InterpolateDeltaDba(idlePct) > 1.5 + noiseTol * 1.5)
+            while (idlePct > minSpinFloor && fan.InterpolateDeltaDba(idlePct) > 1.5 + noiseTol * 1.5)
             {
-                idlePct = Math.Max(0, idlePct - 5);
-                if (idlePct < fan.StartPercent && fan.ZeroRpmCapable) { idlePct = 0; break; }
-                if (idlePct <= fan.MinEffectivePercent) break;
+                idlePct = Math.Max(minSpinFloor, idlePct - 5.0);
             }
-            idleSpeeds[fan.FanId] = Math.Round(idlePct, 1);
+            idleSpeeds[fan.FanId] = Math.Round(Math.Max(idlePct, minSpinFloor), 1);
         }
 
         // 3. Build individual FanOptimizationPlans (Graph / Mix / Board) with Dynamic Hysteresis
@@ -71,8 +70,9 @@ public sealed class AcousticThermalSolver
 
             sensMap.TryGetValue(fan.FanId, out var sens);
             var dom = sens?.DominantSource ?? (fan.Role == FanRole.GpuFan ? DominantHeatSource.Gpu : DominantHeatSource.Cpu);
-            double idlePct = idleSpeeds.TryGetValue(fan.FanId, out var ip) ? ip : 20;
-            double loadPct = loadSpeeds.TryGetValue(fan.FanId, out var lp) ? lp : 60;
+            double minSpinFloor = ComputeNonZeroFloorPercent(fan);
+            double idlePct = Math.Max(minSpinFloor, idleSpeeds.TryGetValue(fan.FanId, out var ip) ? ip : minSpinFloor);
+            double loadPct = Math.Max(minSpinFloor, loadSpeeds.TryGetValue(fan.FanId, out var lp) ? lp : 60);
             double panicPct = Math.Min(100, Math.Max(loadPct + 15, perfTol > 0.7 ? 100 : 88));
 
             // Dynamic hysteresis & response time tuned by preset + Stage 3 measured transient profile
@@ -340,6 +340,42 @@ public sealed class AcousticThermalSolver
     }
 
     /// <summary>
+    /// Computes the lowest stable non-zero-RPM command percent for a fan to prevent 0 RPM stall and start/stop cycling.
+    /// Fans that can stop at low duty receive a +5% anti-stall safety margin above their measured spin-up point.
+    /// </summary>
+    public static double ComputeNonZeroFloorPercent(FanAcousticProfile fan)
+    {
+        double hardMin = fan.Role == FanRole.GpuFan ? 25.0 : 10.0;
+        double floor = hardMin;
+
+        var ordered = fan.Points.OrderBy(p => p.CommandPercent).ToList();
+        bool canStall = fan.ZeroRpmCapable || ordered.Any(p => p.Rpm < 100);
+        double antiStallMargin = canStall ? 5.0 : 0.0;
+
+        if (ordered.Count > 0)
+        {
+            var firstSpin = ordered.FirstOrDefault(p => p.Rpm >= 200)
+                            ?? ordered.FirstOrDefault(p => p.Rpm > 0);
+            if (firstSpin != null)
+            {
+                floor = Math.Max(floor, firstSpin.CommandPercent + antiStallMargin);
+            }
+        }
+        else if (fan.Role != FanRole.GpuFan)
+        {
+            floor = Math.Max(floor, 15.0);
+        }
+
+        if (fan.StartPercent > 0)
+            floor = Math.Max(floor, fan.StartPercent + antiStallMargin);
+
+        if (fan.MinEffectivePercent > 0)
+            floor = Math.Max(floor, fan.MinEffectivePercent);
+
+        return Math.Round(Math.Clamp(floor, hardMin, 45.0), 1);
+    }
+
+    /// <summary>
     /// Finds a comfortable Balanced-preset loudness anchor PWM% (where fan adds ~4.0 dBA above ambient)
     /// and scales it smoothly for Quiet / Balanced / Performance / Custom presets.
     /// </summary>
@@ -398,7 +434,8 @@ public sealed class AcousticThermalSolver
         foreach (var f in unlocked)
         {
             sensMap.TryGetValue(f.FanId, out var s);
-            double startFloor = Math.Max(f.MinEffectivePercent, f.Role == FanRole.GpuFan ? 30.0 : 25.0);
+            double nonZeroFloor = ComputeNonZeroFloorPercent(f);
+            double startFloor = Math.Max(nonZeroFloor, Math.Max(f.MinEffectivePercent, f.Role == FanRole.GpuFan ? 30.0 : 25.0));
 
             if (s?.LowSpeedScoreDeclining == true)
             {
@@ -586,14 +623,12 @@ public sealed class AcousticThermalSolver
         t3 = Math.Round(t3, 1);
         t4 = Math.Round(t4, 1);
 
-        double p0 = idlePct;
-        double p1 = Math.Max(idlePct, idlePct + (loadPct - idlePct) * 0.18);
-        double p2 = idlePct + (loadPct - idlePct) * 0.55;
-        double p3 = loadPct;
-        double p4 = Math.Max(loadPct, panicPct);
-
-        if (fan.ZeroRpmCapable && p0 == 0 && p1 > 0 && p1 < fan.StartPercent)
-            p1 = fan.StartPercent;
+        double safeFloor = ComputeNonZeroFloorPercent(fan);
+        double p0 = Math.Max(safeFloor, idlePct);
+        double p1 = Math.Max(p0, p0 + (Math.Max(p0, loadPct) - p0) * 0.18);
+        double p2 = Math.Max(p1, p0 + (Math.Max(p0, loadPct) - p0) * 0.55);
+        double p3 = Math.Max(p2, loadPct);
+        double p4 = Math.Max(p3, panicPct);
 
         var finalPts = new List<CurvePoint>
         {

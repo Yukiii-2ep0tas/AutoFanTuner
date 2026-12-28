@@ -593,4 +593,144 @@ public class FanControlExporterAndHardwareTests
         // Must NEVER pulse the GPU fan during motherboard pump locator
         Assert.DoesNotContain(events, e => e.ActiveFanId != null && e.ActiveFanId.StartsWith("ADLX/"));
     }
+
+    [Fact]
+    public void SolverAndExporter_EnforceNonZeroAntiStallFloorForAllFans()
+    {
+        var profile = new CalibrationProfile
+        {
+            PrimaryCpuTempFanControlId = "/amdcpu/0/temperature/10",
+            PrimaryCpuTempSensorName = "CCDs Average (Tdie)",
+            PrimaryGpuTempFanControlId = "ADLX/AMD Radeon RX 9070 XT/768/temp/GPU",
+            PrimaryGpuTempSensorName = "GPU",
+            BaseCpuIdleC = 41,
+            BaseGpuIdleC = 36,
+            BaseCpuLoadBaselineC = 92,
+            BaseGpuLoadBaselineC = 58,
+            FanAcoustics = new List<FanAcousticProfile>
+            {
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/5",
+                    FanControlId = "/lpc/it8689e/control/5",
+                    FanName = "[背部] 主板风扇 #6",
+                    Role = FanRole.CaseOrRadiator,
+                    Placement = FanPlacement.Rear,
+                    StartPercent = 10,
+                    StopPercent = 5,
+                    MinEffectivePercent = 10,
+                    ZeroRpmCapable = true,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 0, Rpm = 0, RelativeDba = 0 },
+                        new() { CommandPercent = 10, Rpm = 400, RelativeDba = 0 },
+                        new() { CommandPercent = 20, Rpm = 595, RelativeDba = 1.4 },
+                        new() { CommandPercent = 60, Rpm = 1350, RelativeDba = 11.2 },
+                        new() { CommandPercent = 100, Rpm = 2116, RelativeDba = 23.8 }
+                    }
+                },
+                new()
+                {
+                    FanId = "/lpc/it8689e/control/0",
+                    FanControlId = "/lpc/it8689e/control/0",
+                    FanName = "[顶部] 主板风扇 #1",
+                    Role = FanRole.CaseOrRadiator,
+                    Placement = FanPlacement.Top,
+                    StartPercent = 0,
+                    StopPercent = 0,
+                    MinEffectivePercent = 0,
+                    ZeroRpmCapable = false,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 0, Rpm = 412, RelativeDba = 0.6 },
+                        new() { CommandPercent = 10, Rpm = 407, RelativeDba = 0 },
+                        new() { CommandPercent = 20, Rpm = 645, RelativeDba = 1.2 },
+                        new() { CommandPercent = 60, Rpm = 1679, RelativeDba = 13.8 },
+                        new() { CommandPercent = 100, Rpm = 2320, RelativeDba = 25.3 }
+                    }
+                },
+                new()
+                {
+                    FanId = "ADLX/AMD Radeon RX 9070 XT/768/control",
+                    FanControlId = "ADLX/AMD Radeon RX 9070 XT/768/control",
+                    FanName = "[显卡] AMD Radeon RX 9070 XT 风扇",
+                    Role = FanRole.GpuFan,
+                    Placement = FanPlacement.Gpu,
+                    StartPercent = 10,
+                    StopPercent = 5,
+                    MinEffectivePercent = 25,
+                    ZeroRpmCapable = true,
+                    Points = new List<AcousticPoint>
+                    {
+                        new() { CommandPercent = 0, Rpm = 0, RelativeDba = 0 },
+                        new() { CommandPercent = 10, Rpm = 1089, RelativeDba = 1.0 },
+                        new() { CommandPercent = 20, Rpm = 1107, RelativeDba = 1.2 },
+                        new() { CommandPercent = 40, Rpm = 1720, RelativeDba = 14.5 },
+                        new() { CommandPercent = 100, Rpm = 3170, RelativeDba = 31.7 }
+                    }
+                }
+            },
+            FanSensitivities = new List<FanThermalSensitivity>
+            {
+                new() { FanId = "/lpc/it8689e/control/5", FanName = "[背部] 主板风扇 #6", DominantSource = DominantHeatSource.LowImpact },
+                new() { FanId = "/lpc/it8689e/control/0", FanName = "[顶部] 主板风扇 #1", CpuCoolingDegPer10Pct = 0.8, OptimalKneePercent = 70, DominantSource = DominantHeatSource.Cpu },
+                new() { FanId = "ADLX/AMD Radeon RX 9070 XT/768/control", FanName = "[显卡] RX 9070 XT", GpuCoolingDegPer10Pct = 1.8, DominantSource = DominantHeatSource.Gpu }
+            }
+        };
+
+        var solver = new AcousticThermalSolver();
+        var exporter = new FanControlExporter();
+
+        foreach (var preset in new[] { PresetMode.Quiet, PresetMode.Balanced, PresetMode.Performance })
+        {
+            var opt = solver.Solve(profile, OptimizationPreferences.ForPreset(preset));
+
+            var rear = opt.FanPlans.Single(p => p.FanId == "/lpc/it8689e/control/5");
+            var top = opt.FanPlans.Single(p => p.FanId == "/lpc/it8689e/control/0");
+            var gpu = opt.FanPlans.Single(p => p.FanId.StartsWith("ADLX/"));
+
+            Assert.True(rear.TargetIdlePercent >= 15.0, $"{preset} rear idle should be >= 15%, got {rear.TargetIdlePercent}");
+            Assert.True(top.TargetIdlePercent >= 10.0, $"{preset} top idle should be >= 10%, got {top.TargetIdlePercent}");
+            Assert.True(gpu.TargetIdlePercent >= 25.0, $"{preset} gpu idle should be >= 25%, got {gpu.TargetIdlePercent}");
+
+            foreach (var plan in opt.FanPlans)
+            {
+                foreach (var curve in plan.Curves)
+                {
+                    Assert.All(curve.Points, pt => Assert.True(pt.Percent >= plan.TargetIdlePercent,
+                        $"{preset} {plan.FanName} curve point {pt.TempC}C={pt.Percent}% dropped below idle floor {plan.TargetIdlePercent}%"));
+                }
+            }
+
+            var json = exporter.BuildFanControlJson(profile, opt, SampleV262Config);
+            var root = JsonNode.Parse(json)!;
+            var controls = root["FanControl"]!["Controls"]!.AsArray();
+            var curves = root["FanControl"]!["FanCurves"]!.AsArray();
+
+            var rearCtrl = controls.First(c => c!["Identifier"]!.GetValue<string>() == "/lpc/it8689e/control/5")!;
+            int rearMin = rearCtrl["MinimumPercent"]!.GetValue<int>();
+            int rearStart = rearCtrl["SelectedStart"]!.GetValue<int>();
+            int rearStop = rearCtrl["SelectedStop"]!.GetValue<int>();
+            Assert.True(rearMin >= 15, $"Expected rear MinimumPercent >= 15, got {rearMin}");
+            Assert.True(rearStart < rearMin, $"Expected rear SelectedStart ({rearStart}) < MinimumPercent ({rearMin})");
+            Assert.True(rearStop < rearStart, $"Expected rear SelectedStop ({rearStop}) < SelectedStart ({rearStart})");
+
+            var gpuCtrl = controls.First(c => c!["Identifier"]!.GetValue<string>() == "ADLX/AMD Radeon RX 9070 XT/768/control")!;
+            Assert.True(gpuCtrl["MinimumPercent"]!.GetValue<int>() >= 25);
+
+            // Verify no exported AutoFan Graph curve point ever has 0%
+            foreach (var cNode in curves)
+            {
+                var name = cNode?["Name"]?.GetValue<string>() ?? "";
+                if (!name.StartsWith("AutoFan_")) continue;
+                if (cNode?["Points"] is not JsonArray pts) continue;
+                foreach (var pNode in pts)
+                {
+                    var parts = pNode!.GetValue<string>().Split(',');
+                    double pct = double.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture);
+                    Assert.True(pct >= 10.0, $"Exported curve {name} had point {pNode} below 10% anti-stall floor");
+                }
+            }
+        }
+    }
 }
