@@ -5,11 +5,11 @@
         Title="AutoFan Tuner"
         Width="1220" Height="820"
         MinWidth="980" MinHeight="660"
-        Background="#FFFFFF"
+        Background="#F0F4F9"
         WindowStartupLocation="CenterScreen"
         PreviewKeyDown="Window_PreviewKeyDown"
         Closing="Window_Closing">
-    <Grid Background="#FFFFFF">
-        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#FFFFFF" />
+    <Grid Background="#F0F4F9">
+        <wv2:WebView2 x:Name="WebView" DefaultBackgroundColor="#F0F4F9" />
     </Grid>
 </Window>

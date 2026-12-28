@@ -1,4 +1,5 @@
-// AutoFan Tuner v4.0 UI — Horizontal Fan Cards, Skippable Cooling Onboarding, Clean 5-Zone Chassis, Multi-Series Chart & Zero Slash/Dot Separators
+// AutoFan Tuner v5.0 — Authentic Google Material 3 Production UI Controller
+// Full WebView2 RPC bridge + 2-step Pump Locator + Stage 3-1 Drag-Pause Gate + Adaptive Stage 3 KPI Cards
 
 const HAS_WEBVIEW = !!(window.chrome && window.chrome.webview);
 const rpcPending = new Map();
@@ -56,7 +57,7 @@ function showResultDialog(kind, title, message, showLogBtn = false) {
   const modal = document.getElementById("resultModal");
   const iconWrap = document.getElementById("resultIconWrap");
   const iconName = kind === "ok" ? "check-circle-2" : kind === "warn" ? "alert-triangle" : "x-circle";
-  iconWrap.className = `dialog-icon ${kind}`;
+  iconWrap.className = `result-icon ${kind}`;
   iconWrap.innerHTML = `<i data-lucide="${iconName}"></i>`;
   document.getElementById("resultTitle").textContent = title;
   document.getElementById("resultMessage").textContent = message;
@@ -71,7 +72,7 @@ const PLACEMENT_LABELS = {
   Front: "前",
   Rear: "后",
   Bottom: "底",
-  Gpu: "显卡锁定",
+  Gpu: "显卡自动",
   Pump: "水泵锁定"
 };
 
@@ -79,7 +80,7 @@ const state = {
   step: 1,
   subStage: 1,
   completedStage: 0,
-  coolingType: localStorage.getItem("autofan_cooling_type") || "water", // "water" | "air"
+  coolingType: localStorage.getItem("autofan_cooling_type") || "water",
   externalPumpConfirmed: localStorage.getItem("autofan_external_pump") === "1",
   pumpLocatorRunning: false,
   pumpLocatorActiveFanId: null,
@@ -88,10 +89,10 @@ const state = {
   awaitingPlacementFanId: null,
   report: null,
   fans: [],
-  includedFans: {},     // fanId -> bool (加入测试勾选框)
-  fanRpms: {},          // fanId -> live RPM
-  fanDba: {},           // fanId -> latest ΔdBA
-  placements: {},       // fanId -> Top | Rear | Bottom | Front | Pump | Gpu | Unassigned
+  includedFans: {},
+  fanRpms: {},
+  fanDba: {},
+  placements: {},
   activeSweepingFanId: null,
   audioMode: "mobile-lan",
   audioConnected: false,
@@ -123,18 +124,18 @@ function rpmToSpinVars(rpm) {
   return { dur: `${durSec.toFixed(2)}s`, play: "running" };
 }
 
-function fanRotorHtml(fanId, rpm, kind = "fan", size = "md") {
+function fanRotorHtml(fanId, rpm, kind = "fan", size = "") {
   const { dur, play } = rpmToSpinVars(rpm);
   const kindCls = kind === "pump" ? "is-pump" : kind === "gpu" ? "is-gpu" : "";
-  const sizeCls = size === "lg" ? "is-lg" : size === "sm" ? "is-sm" : "";
+  const sizeCls = size ? `is-${size}` : "";
   return `
-    <div class="rotor-wrap ${kindCls} ${sizeCls}" data-rotor-fan="${escapeHtml(fanId)}">
+    <div class="rotor-badge ${kindCls} ${sizeCls}" data-rotor-fan="${escapeHtml(fanId)}">
       <svg class="rotor-svg" style="--rpm-dur:${dur};--rpm-play:${play}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="2.3" fill="currentColor"/>
-        <path d="M12 9.7C12 5.8 14.8 3.2 16.7 5.0C18.1 6.3 15.8 9.8 13.8 10.6"/>
-        <path d="M14.3 12C18.2 12 20.8 14.8 19.0 16.7C17.7 18.1 14.2 15.8 13.4 13.8"/>
-        <path d="M12 14.3C12 18.2 9.2 20.8 7.3 19.0C5.9 17.7 8.2 14.2 10.2 13.4"/>
-        <path d="M9.7 12C5.8 12 3.2 9.2 5.0 7.3C6.3 5.9 9.8 8.2 10.6 10.2"/>
+        <circle cx="12" cy="12" r="2.2" fill="currentColor"/>
+        <path d="M12 9.8C12 5.9 14.8 3.3 16.7 5.1C18.1 6.4 15.8 9.8 13.8 10.6"/>
+        <path d="M14.2 12C18.1 12 20.7 14.8 18.9 16.7C17.6 18.1 14.2 15.8 13.4 13.8"/>
+        <path d="M12 14.2C12 18.1 9.2 20.7 7.3 18.9C5.9 17.6 8.2 14.2 10.2 13.4"/>
+        <path d="M9.8 12C5.9 12 3.3 9.2 5.1 7.3C6.4 5.9 9.8 8.2 10.6 10.2"/>
       </svg>
     </div>`;
 }
@@ -155,20 +156,29 @@ function hasConfirmedPumpOrBypass() {
   return state.fans.some(f => f.role === "Pump" || state.placements[f.id] === "Pump");
 }
 
-function updateHeroActiveRotor(rpm, activeName, activePct) {
+function updateStage1HeroCards(rpm, activeName, activePct, deltaDba) {
   const { dur, play } = rpmToSpinVars(rpm);
-  const svg = document.getElementById("heroActiveRotorSvg");
+  const svg = document.getElementById("s1RotorSvg");
   if (svg) {
     svg.style.setProperty("--rpm-dur", dur);
     svg.style.setProperty("--rpm-play", play);
   }
-  const rpmEl = document.getElementById("heroActiveRpm");
-  if (rpmEl) rpmEl.innerHTML = `${Math.round(rpm || 0)} <small>RPM</small>`;
-  const metaEl = document.getElementById("heroActiveMeta");
-  if (metaEl && activeName) {
-    metaEl.textContent = activePct !== null && activePct !== undefined
-      ? `${shortFanName(activeName)}  ${Math.round(activePct)}% 转速`
+  const rpmEl = document.getElementById("s1ActiveRpm");
+  if (rpmEl) rpmEl.textContent = rpm > 0 ? String(Math.round(rpm)) : "--";
+
+  const stEl = document.getElementById("s1SweepState");
+  if (stEl && activeName) {
+    stEl.textContent = activePct !== null && activePct !== undefined
+      ? `${shortFanName(activeName)} ${Math.round(activePct)}%`
       : shortFanName(activeName);
+  }
+
+  if (deltaDba !== null && deltaDba !== undefined) {
+    const db = Number(deltaDba || 0);
+    const dbEl = document.getElementById("s1DeltaDba");
+    if (dbEl) dbEl.textContent = `+${db.toFixed(1)}`;
+    const bar = document.getElementById("s1NoiseBar");
+    if (bar) bar.style.width = `${Math.max(4, Math.min(100, (db / 22) * 100))}%`;
   }
 }
 
@@ -218,10 +228,8 @@ function handleBackendEvent(name, data) {
     updateAudioMeter(data);
   } else if (name === "preflightProgress") {
     const badge = document.getElementById("preflightBadge");
-    badge.className = "status-pill info";
-    badge.innerHTML = `<i data-lucide="activity"></i><span>${escapeHtml(data.convergenceStatus || "校验中")}</span>`;
-    badge.classList.remove("hidden");
-    renderIcons();
+    badge.className = "m3-chip-tonal";
+    badge.textContent = data.convergenceStatus || "校验中";
   } else if (name === "calibrationProgress") {
     updateCalibrationProgress(data);
   } else if (name === "awaitFanPlacement") {
@@ -238,19 +246,19 @@ function handleBackendEvent(name, data) {
     state.awaitingPlacementFanId = null;
     document.getElementById("placementPromptBar")?.classList.add("hidden");
     setCalibratingUi(false);
-    setDot("dotStep3", "warn");
+    setNavState(3, "warn");
     document.getElementById("calStatusMsg").textContent = data.reason;
     renderChassisAndDock();
     showResultDialog("warn", "测算已中止", data.reason, true);
   }
 }
 
-function setDot(id, cls) {
-  const el = document.getElementById(id);
-  if (el) el.className = "tl-dot " + (cls || "");
+function setNavState(stepNum, cls) {
+  const el = document.getElementById(`navState${stepNum}`);
+  if (el) el.className = "nav-state " + (cls || "");
 }
 
-// ==================== Onboarding Guide (Step 1: Cooling Type -> Step 2: Water Pump Locator) ====================
+// ==================== Onboarding Guide (Step 1: Cooling -> Step 2: Water Pump Locator) ====================
 function applyCoolingTypeUi(type) {
   state.coolingType = type === "air" ? "air" : "water";
   localStorage.setItem("autofan_cooling_type", state.coolingType);
@@ -262,7 +270,7 @@ function applyCoolingTypeUi(type) {
   if (label) label.textContent = state.coolingType === "water" ? "水冷散热" : "风冷散热";
 
   const nextLabel = document.getElementById("guideNextLabel");
-  if (nextLabel) nextLabel.textContent = state.coolingType === "water" ? "下一步 定位水泵" : "确认设置并进入";
+  if (nextLabel) nextLabel.textContent = state.coolingType === "water" ? "下一步 定位水泵" : "确认进入软件";
 
   const pumpZone = document.getElementById("dropZonePump");
   if (pumpZone) pumpZone.classList.toggle("hidden", state.coolingType === "air");
@@ -275,8 +283,8 @@ function updatePumpGateUi() {
   if (!btnTop) return;
   const needPump = state.coolingType === "water" && !hasConfirmedPumpOrBypass();
   btnTop.classList.toggle("hidden", state.coolingType === "air");
-  btnTop.className = `btn ${needPump ? "btn-primary" : "btn-warn"}`;
-  btnTop.innerHTML = `<i data-lucide="droplets"></i><span>${needPump ? "必做 定位水泵" : "重设水泵"}</span>`;
+  btnTop.className = `m3-btn ${needPump ? "m3-btn-filled" : "m3-btn-tonal"}`;
+  btnTop.innerHTML = `<i data-lucide="locate-fixed"></i><span>${needPump ? "必做 定位水泵" : "定位水泵"}</span>`;
   renderIcons();
 }
 
@@ -316,7 +324,7 @@ function renderPumpCandidates() {
 
   const cands = state.fans.filter(f => f.role !== "GpuFan");
   if (cands.length === 0) {
-    host.innerHTML = `<div class="mcard"><div class="mcard-label"><span>未检测到主板风扇通道，请先以管理员权限扫描硬件</span></div></div>`;
+    host.innerHTML = `<div class="pump-row"><div class="pump-row-info"><div class="pump-row-meta">未检测到主板风扇通道，请先以管理员权限扫描硬件</div></div></div>`;
     return;
   }
 
@@ -330,32 +338,30 @@ function renderPumpCandidates() {
     const rpm = state.fanRpms[f.id] ?? f.currentRpm ?? 0;
     const pct = Math.round(f.currentPercent || 0);
     const badgeHtml = isPump
-      ? `<span class="status-pill ok">已锁定水泵</span>`
+      ? `<span class="m3-chip-tonal">已锁定水泵</span>`
       : isPulsing
-      ? `<span class="status-pill info">测试中 ${escapeHtml(state.pumpLocatorPhase)}</span>`
+      ? `<span class="m3-chip-tonal">测试中 ${escapeHtml(state.pumpLocatorPhase)}</span>`
       : isSusp
-      ? `<span class="status-pill warn">降速温升 疑似水泵</span>`
+      ? `<span class="m3-chip-neutral">降速温升 疑似水泵</span>`
       : "";
 
     return `
-      <div class="pump-cand-card ${isPulsing ? "is-pulsing" : ""} ${isPump ? "is-confirmed" : ""}">
+      <div class="pump-row ${isPulsing ? "is-pulsing" : ""} ${isPump ? "is-selected" : ""}">
         ${fanRotorHtml(f.id, rpm, isPump ? "pump" : "fan", "md")}
-        <div class="pump-cand-info">
-          <div class="pump-cand-name">${escapeHtml(shortFanName(f.name))}</div>
-          <div class="pump-cand-meta">
+        <div class="pump-row-info">
+          <div class="pump-row-name">${escapeHtml(shortFanName(f.name))}</div>
+          <div class="pump-row-meta">
             <span class="mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(rpm)} <small>RPM</small></span>
-            <span class="mono">${pct}% 转速</span>
+            <span class="mono">${pct}%</span>
             ${badgeHtml}
           </div>
         </div>
-        <div class="pump-cand-actions">
-          <button class="btn btn-ghost btn-sm btn-pump-pulse" data-id="${escapeHtml(f.id)}" ${!isAdmin || state.pumpLocatorRunning ? "disabled" : ""}>
-            <i data-lucide="volume-2"></i><span>试转</span>
-          </button>
-          <button class="btn ${isPump ? "btn-ok" : "btn-primary"} btn-sm btn-pump-pick" data-id="${escapeHtml(f.id)}">
-            <i data-lucide="${isPump ? "check" : "droplets"}"></i><span>${isPump ? "已选为水泵" : "设为水泵"}</span>
-          </button>
-        </div>
+        <button class="m3-btn m3-btn-outlined m3-btn-sm btn-pump-pulse" data-id="${escapeHtml(f.id)}" ${!isAdmin || state.pumpLocatorRunning ? "disabled" : ""}>
+          <i data-lucide="volume-2"></i><span>试转</span>
+        </button>
+        <button class="m3-btn ${isPump ? "m3-btn-filled" : "m3-btn-tonal"} m3-btn-sm btn-pump-pick" data-id="${escapeHtml(f.id)}">
+          <i data-lucide="${isPump ? "check" : "droplets"}"></i><span>${isPump ? "已选水泵" : "设为水泵"}</span>
+        </button>
       </div>`;
   }).join("");
 
@@ -389,7 +395,7 @@ function renderPumpCandidates() {
         renderFanList(state.fans);
         renderChassisAndDock();
         updatePumpGateUi();
-        showToast(`已锁定 [${shortFanName(res.name || id)}] 为 100% 恒速水泵`, "ok");
+        showToast(`已锁定 ${shortFanName(res.name || id)} 为 100% 恒速水泵`, "ok");
         return res;
       }, {
         busyText: "锁定中",
@@ -433,11 +439,8 @@ document.getElementById("choiceWater").addEventListener("click", () => applyCool
 document.getElementById("choiceAir").addEventListener("click", () => applyCoolingTypeUi("air"));
 document.getElementById("btnSkipGuide").addEventListener("click", closeOnboardingModal);
 document.getElementById("btnStartFromGuide").addEventListener("click", () => {
-  if (state.coolingType === "water") {
-    showOnboardingStep(2);
-  } else {
-    closeOnboardingModal();
-  }
+  if (state.coolingType === "water") showOnboardingStep(2);
+  else closeOnboardingModal();
 });
 document.getElementById("btnGuideBack1").addEventListener("click", () => {
   if (state.pumpLocatorRunning) rpc("stopPumpLocator").catch(() => {});
@@ -445,6 +448,7 @@ document.getElementById("btnGuideBack1").addEventListener("click", () => {
 });
 document.getElementById("btnFinishPumpStep").addEventListener("click", closeOnboardingModal);
 document.getElementById("btnOpenGuide").addEventListener("click", () => openOnboardingModal(1));
+document.getElementById("coolingSummaryChip").addEventListener("click", () => openOnboardingModal(1));
 document.getElementById("btnLocatePumpTop").addEventListener("click", () => openOnboardingModal(2));
 document.getElementById("btnPumpRelaunchAdmin").addEventListener("click", e => {
   runButtonAction(e.currentTarget, () => rpc("relaunchAsAdmin"), { busyText: "重启中", errorTitle: "提权失败" }).catch(() => {});
@@ -524,22 +528,24 @@ async function openLogsModal() {
 // ==================== Step Navigation ====================
 function goStep(n) {
   state.step = n;
-  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+  document.querySelectorAll(".m3-page").forEach(v => v.classList.remove("active"));
   document.getElementById(`step-${n}`).classList.add("active");
-  document.querySelectorAll(".tl-step").forEach(btn => {
-    const s = Number(btn.dataset.step);
-    btn.classList.toggle("active", s === n);
-    btn.classList.toggle("done", s < n);
+  document.querySelectorAll(".nav-pill").forEach(btn => {
+    btn.classList.toggle("active", Number(btn.dataset.step) === n);
   });
   if (n === 3) {
     renderChassisAndDock();
     setSubStage(state.subStage);
-    setTimeout(() => liveChart.draw(), 30);
+    requestAnimationFrame(() => liveChart.draw());
   }
-  if (n === 4 && state.currentOpt) setTimeout(() => curveChart.render(getSelectedPlan()), 30);
+  if (n === 4 && state.currentOpt) {
+    renderOptimizationResult(state.currentOpt);
+    requestAnimationFrame(() => curveChart.render(getSelectedPlan()));
+  }
+  renderIcons();
 }
 
-document.querySelectorAll(".tl-step").forEach(btn => {
+document.querySelectorAll(".nav-pill").forEach(btn => {
   btn.addEventListener("click", () => {
     const target = Number(btn.dataset.step);
     if (target >= 2 && state.coolingType === "water" && !hasConfirmedPumpOrBypass()) {
@@ -555,7 +561,7 @@ document.querySelectorAll(".tl-step").forEach(btn => {
   });
 });
 
-// ==================== Step 1: Hardware (Horizontal Left-Right Fan Cards) ====================
+// ==================== Step 1: Hardware & Fans ====================
 async function runSystemCheck() {
   const report = await rpc("systemCheck", {});
   state.report = report;
@@ -565,7 +571,6 @@ async function runSystemCheck() {
     state.fanRpms[f.id] = f.currentRpm || 0;
     if (state.includedFans[f.id] === undefined) state.includedFans[f.id] = !f.isLocked;
     if (!state.placements[f.id]) {
-      // GPU is ALWAYS locked to Gpu position automatically (no manual sound-locating needed!)
       if (f.role === "GpuFan") state.placements[f.id] = "Gpu";
       else if (f.role === "Pump") state.placements[f.id] = "Pump";
       else state.placements[f.id] = f.placement || "Unassigned";
@@ -575,7 +580,7 @@ async function runSystemCheck() {
   document.getElementById("btnAdmin").classList.toggle("hidden", report.isAdmin);
   document.getElementById("btnInstallFurMark").classList.toggle("hidden", !!report.furMarkFound);
   document.getElementById("stSensors").textContent = `${(report.tempSensors || []).length}`;
-  setDot("dotStep1", report.isAdmin ? "ok" : "warn");
+  setNavState(1, report.isAdmin ? "ok" : "warn");
 
   renderFanList(state.fans);
   renderChassisAndDock();
@@ -593,7 +598,7 @@ function renderFanList(fans) {
   document.getElementById("fanCountText").textContent = `${fans.length}`;
   const host = document.getElementById("fanList");
   if (fans.length === 0) {
-    host.innerHTML = `<div class="connect-box"><strong style="display:flex;align-items:center;gap:8px;"><i data-lucide="shield-alert"></i>未扫描到风扇，请点击左下角「管理员重启」</strong></div>`;
+    host.innerHTML = `<div class="m3-card-tonal"><strong style="display:flex;align-items:center;gap:8px;"><i data-lucide="shield-alert"></i>未扫描到风扇，请点击左下角「管理员重启」</strong></div>`;
     renderIcons();
     return;
   }
@@ -604,39 +609,37 @@ function renderFanList(fans) {
     const isGpu = f.role === "GpuFan" || pl === "Gpu";
     const rotorKind = isPump ? "pump" : isGpu ? "gpu" : "fan";
     const roleLabel = isPump ? "水泵" : isGpu ? "显卡" : (pl !== "Unassigned" ? PLACEMENT_LABELS[pl] : "风扇");
-    const roleCls = isPump ? "warn" : isGpu ? "info" : "ok";
+    const roleCls = isGpu || (!isPump && pl !== "Unassigned") ? "is-blue" : "";
     const joined = state.includedFans[f.id] !== false && !f.isLocked;
 
     return `
-      <div class="fan-card-h ${f.isLocked ? "locked" : ""} ${!joined && !f.isLocked ? "excluded" : ""}" data-fan-id="${escapeHtml(f.id)}">
-        <div class="fan-left-col">
-          ${fanRotorHtml(f.id, f.currentRpm || 0, rotorKind, "lg")}
-          <span class="status-pill ${roleCls}">${escapeHtml(roleLabel)}</span>
+      <div class="fan-card ${f.isLocked ? "is-locked" : ""} ${!joined && !f.isLocked ? "is-excluded" : ""}" data-fan-id="${escapeHtml(f.id)}">
+        <div class="fan-left">
+          ${fanRotorHtml(f.id, f.currentRpm || 0, rotorKind)}
+          <span class="fan-role-tag ${roleCls}">${escapeHtml(roleLabel)}</span>
         </div>
 
-        <div class="fan-right-col">
-          <div class="fan-name-row">
-            <div class="fan-title" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
-          </div>
+        <div class="fan-right">
+          <div class="fan-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
 
-          <div class="fan-metrics-row">
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="gauge"></i><span>实时转速</span></div>
-              <div class="mcard-val mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(f.currentRpm || 0)} <small>RPM</small></div>
+          <div class="fan-stats-row">
+            <div class="fan-stat">
+              <span class="fan-stat-label">实时转速</span>
+              <div class="fan-stat-val mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(f.currentRpm || 0)} <small>RPM</small></div>
             </div>
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="percent"></i><span>转速比例</span></div>
-              <div class="mcard-val mono fan-pct">${Math.round(f.currentPercent || 0)} <small>%</small></div>
+            <div class="fan-stat">
+              <span class="fan-stat-label">转速比例</span>
+              <div class="fan-stat-val mono fan-pct">${Math.round(f.currentPercent || 0)} <small>%</small></div>
             </div>
           </div>
 
-          <div class="fan-controls-row">
-            <label class="join-check">
+          <div class="fan-footer-row">
+            <label class="m3-checkbox">
               <input type="checkbox" class="chk-join-test" data-id="${escapeHtml(f.id)}" ${joined ? "checked" : ""} ${f.isLocked ? "disabled" : ""} />
               <span>加入测试</span>
             </label>
 
-            <button class="btn btn-sm ${f.isLocked ? "btn-warn" : "btn-ghost"} btn-toggle-lock"
+            <button class="m3-btn m3-btn-sm ${f.isLocked ? "m3-btn-tonal" : "m3-btn-outlined"} btn-toggle-lock"
                     data-id="${escapeHtml(f.id)}" data-locked="${f.isLocked}">
               <i data-lucide="${f.isLocked ? "unlock" : "lock"}"></i>
               <span>${f.isLocked ? "已锁定" : "锁定"}</span>
@@ -678,7 +681,7 @@ function renderFanList(fans) {
       }, {
         busyText: "更新中",
         successTitle: nextLock ? "已锁定保护" : "已解锁通道",
-        onSuccess: res => `[${res.name}] ${nextLock ? "已锁定保护，不参与调速扫频。" : "已恢复参与测算。"}`
+        onSuccess: res => `${res.name} ${nextLock ? "已锁定保护，不参与调速扫频。" : "已恢复参与测算。"}`
       }).catch(() => {});
     });
   });
@@ -696,7 +699,7 @@ function updateLiveHardware(data) {
     const r = Number(f.currentRpm || 0);
     rpmMap[f.id] = r;
     if (r > maxRpm) maxRpm = r;
-    const card = document.querySelector(`.fan-card-h[data-fan-id="${CSS.escape(f.id)}"]`);
+    const card = document.querySelector(`.fan-card[data-fan-id="${CSS.escape(f.id)}"]`);
     if (card) {
       const pctEl = card.querySelector(".fan-pct");
       if (pctEl) pctEl.innerHTML = `${Math.round(f.currentPercent || 0)} <small>%</small>`;
@@ -705,20 +708,24 @@ function updateLiveHardware(data) {
   updateLiveRotors(rpmMap);
 
   if (!state.isCalibrating) {
-    document.getElementById("kpiCpuTemp").innerHTML = s.cpuTempC ? `${s.cpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
-    document.getElementById("kpiCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
-    document.getElementById("kpiGpuTemp").innerHTML = s.gpuTempC ? `${s.gpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
-    document.getElementById("kpiGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
-    document.getElementById("kpiBoardTemp").innerHTML = s.vrmOrBoardTempC > 0 ? `${s.vrmOrBoardTempC.toFixed(0)} <small>°C</small>` : `-- <small>°C</small>`;
-    document.getElementById("kpiActiveRpm").innerHTML = `${Math.round(maxRpm)} <small>RPM</small>`;
-    updateHeroActiveRotor(maxRpm, null, null);
+    document.getElementById("gCpuTemp").innerHTML = s.cpuTempC ? `${s.cpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
+    document.getElementById("gCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("gBoardTag").textContent = s.vrmOrBoardTempC > 0 ? `主板 ${s.vrmOrBoardTempC.toFixed(0)}°C` : "主板 --°C";
+    document.getElementById("gGpuTemp").innerHTML = s.gpuTempC ? `${s.gpuTempC.toFixed(1)} <small>°C</small>` : `-- <small>°C</small>`;
+    document.getElementById("gGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("gGpuHotTag").textContent = s.gpuHotspotC > 0 ? `热点 ${s.gpuHotspotC.toFixed(0)}°C` : "热点 --°C";
+    document.getElementById("gActiveRpm").innerHTML = `${Math.round(maxRpm)} <small>RPM</small>`;
+    if (s.audioDbfsA > -95) {
+      document.getElementById("gCurNoise").textContent = `当前 ${Number(s.audioDbfsA).toFixed(1)} dBFS`;
+    }
+    updateStage1HeroCards(maxRpm, null, null, null);
   }
 }
 
 // ==================== Step 2: Audio ====================
-document.querySelectorAll(".source-card").forEach(btn => {
+document.querySelectorAll(".source-item").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".source-card").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".source-item").forEach(b => b.classList.remove("active"));
     document.querySelectorAll(".audio-pane").forEach(p => p.classList.remove("active"));
     btn.classList.add("active");
     state.audioMode = btn.dataset.audio;
@@ -726,9 +733,9 @@ document.querySelectorAll(".source-card").forEach(btn => {
   });
 });
 
-function setAudioPill(icon, text, cls) {
+function setAudioPill(icon, text, connected) {
   const pill = document.getElementById("audioSourcePill");
-  pill.className = "status-pill " + (cls || "");
+  pill.className = connected ? "m3-chip-tonal" : "m3-chip-neutral";
   pill.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(text)}</span>`;
   renderIcons();
 }
@@ -738,8 +745,8 @@ document.getElementById("btnStartWasapi").addEventListener("click", e => {
     stopWebRtcSession();
     const deviceId = document.getElementById("wasapiSelect").value;
     const res = await rpc("selectAudio", { mode: "wasapi", deviceId });
-    setAudioPill("mic", res.sourceName, "ok");
-    setDot("dotStep2", "ok");
+    setAudioPill("mic", res.sourceName, true);
+    setNavState(2, "ok");
     return res;
   }, {
     busyText: "开启中",
@@ -756,10 +763,11 @@ document.getElementById("btnStartLan").addEventListener("click", e => {
     document.getElementById("lanQrContainer").innerHTML = res.qrSvg;
     document.getElementById("lanQrUrl").textContent = res.url;
     document.getElementById("lanCertText").textContent = res.certUrl;
+    document.getElementById("lanConnState").textContent = "等待手机扫码连接";
     const certLink = document.getElementById("lanCertLink");
     certLink.href = res.certUrl;
     certLink.classList.remove("hidden");
-    setAudioPill("wifi", "等待扫码", "info");
+    setAudioPill("wifi", "等待扫码", false);
     return res;
   }, {
     busyText: "启动中",
@@ -800,9 +808,9 @@ async function startPcWebRtcPeer(relayUrl, roomId) {
   const dc = pc.createDataChannel("autofan-metrics", { ordered: false, maxRetransmits: 0 });
   dc.onopen = () => {
     statusEl.textContent = "直连成功";
-    statusEl.style.color = "#1a73e8";
-    setAudioPill("smartphone", "手机直连", "ok");
-    setDot("dotStep2", "ok");
+    statusEl.style.color = "#0b57d0";
+    setAudioPill("smartphone", "手机直连", true);
+    setNavState(2, "ok");
   };
   dc.onmessage = ev => handleIncomingMobilePacket(ev.data, "WebRTC");
 
@@ -863,15 +871,10 @@ function updateAudioMeter(sample) {
   if (sample.source) {
     state.audioConnected = true;
     state.audioSourceName = sample.source;
-    setAudioPill("mic", sample.source, "ok");
-    setDot("dotStep2", "ok");
-
-    const grid = document.getElementById("connectedAudioGrid");
-    grid.classList.remove("hidden");
-    document.getElementById("connAudioName").textContent = sample.source;
-    document.getElementById("connAudioDb").innerHTML = `${db.toFixed(1)} <small>dBFS</small>`;
-    document.getElementById("connAudioHz").innerHTML = `${hz} <small>Hz</small>`;
-    document.getElementById("connAudioState").textContent = "正常接收";
+    setAudioPill("radio", `已连接 ${sample.source}`, true);
+    setNavState(2, "ok");
+    const lanState = document.getElementById("lanConnState");
+    if (lanState) lanState.textContent = "已建立实时声压回传";
   }
 }
 
@@ -879,10 +882,8 @@ document.getElementById("btnPreflight").addEventListener("click", e => {
   runButtonAction(e.currentTarget, async () => {
     const res = await rpc("preflightAudio");
     const badge = document.getElementById("preflightBadge");
-    badge.className = "status-pill " + (res.passed ? "ok" : "warn");
-    badge.innerHTML = `<i data-lucide="${res.passed ? "check-circle-2" : "alert-triangle"}"></i><span>${res.passed ? `通过 +${res.stepDeltaDb} dBA` : `偏弱 +${res.stepDeltaDb} dBA`}</span>`;
-    badge.classList.remove("hidden");
-    renderIcons();
+    badge.className = res.passed ? "m3-chip-tonal" : "m3-chip-neutral";
+    badge.textContent = res.passed ? `通过 +${res.stepDeltaDb} dBA` : `偏弱 +${res.stepDeltaDb} dBA`;
     if (!res.passed) {
       showResultDialog("warn", "收音校验变化偏弱", res.message, true);
       return null;
@@ -896,9 +897,9 @@ document.getElementById("btnPreflight").addEventListener("click", e => {
   }).catch(() => {});
 });
 
-// ==================== Step 3: 5-Zone Chassis Map + Multi-Series Chart ====================
+// ==================== Step 3: 5-Zone Chassis Map + Adaptive KPI Cards ====================
 function initChassisDropZones() {
-  document.querySelectorAll(".drop-zone").forEach(zone => {
+  document.querySelectorAll(".zone-slot").forEach(zone => {
     zone.addEventListener("dragover", ev => {
       ev.preventDefault();
       zone.classList.add("drag-over");
@@ -916,7 +917,6 @@ function initChassisDropZones() {
 
 async function assignFanPlacement(fanId, placement) {
   const fan = state.fans.find(f => f.id === fanId);
-  // GPU fan is always locked to GPU automatically
   if (fan && fan.role === "GpuFan") return;
 
   state.placements[fanId] = placement;
@@ -929,7 +929,6 @@ async function assignFanPlacement(fanId, placement) {
     showToast("定位保存失败 " + err.message, "error");
   }
 
-  // Dismiss Stage 3-1 placement pause prompt automatically when user finishes dragging!
   if (state.awaitingPlacementFanId && state.awaitingPlacementFanId === fanId && placement !== "Unassigned") {
     state.awaitingPlacementFanId = null;
     document.getElementById("placementPromptBar")?.classList.add("hidden");
@@ -972,7 +971,7 @@ function renderChassisAndDock() {
     : ["Top", "Rear", "Front", "Bottom"];
 
   ["Top", "Rear", "Pump", "Front", "Bottom"].forEach(z => {
-    const zoneEl = document.querySelector(`.drop-zone[data-zone="${z}"]`);
+    const zoneEl = document.querySelector(`.zone-slot[data-zone="${z}"]`);
     const slotEl = document.querySelector(`[data-zone-slots="${z}"]`);
     if (!zoneEl || !slotEl) return;
     if (!zones.includes(z)) { zoneEl.classList.add("hidden"); return; }
@@ -983,18 +982,16 @@ function renderChassisAndDock() {
 
     slotEl.innerHTML = placedFans.map(f => {
       const rpm = state.fanRpms[f.id] ?? f.currentRpm ?? 0;
-      const isSweep = state.activeSweepingFanId === f.id;
       const isPump = z === "Pump" || f.role === "Pump";
       return `
-        <div class="zone-chip ${isSweep ? "is-sweeping" : ""} ${isPump ? "is-fixed" : ""}"
+        <div class="zone-pill ${isPump ? "is-fixed" : ""}"
              draggable="${!isPump}" data-drag-fan="${escapeHtml(f.id)}" title="${escapeHtml(f.name)}">
           ${fanRotorHtml(f.id, rpm, isPump ? "pump" : "fan", "sm")}
-          <span class="zone-chip-rpm" data-chip-rpm="${escapeHtml(f.id)}">${Math.round(rpm)}</span>
+          <span class="mono" data-chip-rpm="${escapeHtml(f.id)}">${Math.round(rpm)}</span>
         </div>`;
     }).join("");
   });
 
-  // Render 2-Column Square Live Spinning Fan Cards (concise short names, zero overflow)
   const strip = document.getElementById("chassisFanStrip");
   if (strip) {
     const acMap = {};
@@ -1010,16 +1007,19 @@ function renderChassisAndDock() {
       const isWaiting = state.awaitingPlacementFanId === f.id;
       const rpm = state.fanRpms[f.id] ?? f.currentRpm ?? 0;
       const kind = isPump ? "pump" : isGpu ? "gpu" : "fan";
-      const pillCls = isPump ? "warn" : isGpu ? "info" : pl !== "Unassigned" ? "ok" : "";
-      const pillText = isWaiting ? "请拖入机箱" : PLACEMENT_LABELS[pl];
+      const tagText = isWaiting ? "请拖入" : PLACEMENT_LABELS[pl];
 
       return `
-        <div class="fan-token-sq ${isSweep ? "is-sweeping" : ""} ${isWaiting ? "is-waiting" : ""} ${isGpu ? "is-locked-pos" : ""} ${isPump ? "is-pump" : ""}"
+        <div class="dock-token ${isSweep ? "is-sweeping" : ""} ${isWaiting ? "is-waiting" : ""} ${isFixed ? "is-fixed" : ""}"
              draggable="${!isFixed}" data-drag-fan="${escapeHtml(f.id)}" title="${escapeHtml(f.name)}">
           ${fanRotorHtml(f.id, rpm, kind, "md")}
-          <div class="fan-token-sq-name">${escapeHtml(shortFanName(f.name))}</div>
-          <div class="fan-token-sq-rpm" data-rpm-text="${escapeHtml(f.id)}">${Math.round(rpm)} <small>RPM</small></div>
-          <span class="status-pill ${isWaiting ? "info" : pillCls}">${escapeHtml(pillText)}</span>
+          <div class="dock-info">
+            <div class="dock-name">${escapeHtml(shortFanName(f.name))}</div>
+            <div class="dock-sub">
+              <span class="mono" data-rpm-text="${escapeHtml(f.id)}">${Math.round(rpm)} <small>RPM</small></span>
+              <span class="dock-tag">${escapeHtml(tagText)}</span>
+            </div>
+          </div>
         </div>`;
     }).join("");
 
@@ -1028,7 +1028,7 @@ function renderChassisAndDock() {
     });
   }
 
-  document.querySelectorAll(".zone-chip[draggable='true']").forEach(el => {
+  document.querySelectorAll(".zone-pill[draggable='true']").forEach(el => {
     el.addEventListener("dragstart", ev => ev.dataTransfer.setData("text/plain", el.dataset.dragFan));
   });
 
@@ -1043,9 +1043,9 @@ function setSubStage(idx) {
     el.classList.toggle("done", state.completedStage >= i && i !== idx);
   });
 
-  // Stage 3-1 shows ONLY 1x2 Active RPM + 1x2 Relative Noise; Stage 3-2 / 3-3 shows full 8-card burn-in grid!
-  document.getElementById("kpiGridStage1")?.classList.toggle("hidden", idx !== 1);
-  document.getElementById("kpiGridBurn")?.classList.toggle("hidden", idx === 1);
+  // Stage 3-1 shows ONLY 2 Hero Cards; Stage 3-2 & 3-3 show 4 Grouped M3 Metric Cards!
+  document.getElementById("calKpiStage1")?.classList.toggle("hidden", idx !== 1);
+  document.getElementById("calKpiStage23")?.classList.toggle("hidden", idx === 1);
 
   if (state.profile && state.completedStage >= idx) {
     renderStageReport(idx, state.profile);
@@ -1054,7 +1054,7 @@ function setSubStage(idx) {
   }
 
   updateStageButtons();
-  setTimeout(() => liveChart.draw(), 30);
+  requestAnimationFrame(() => liveChart.draw());
 }
 
 function updateStageButtons() {
@@ -1088,7 +1088,7 @@ function setCalibratingUi(running) {
   updateStageButtons();
 }
 
-document.querySelectorAll(".pipe-node").forEach(btn => {
+document.querySelectorAll(".sub-tab").forEach(btn => {
   btn.addEventListener("click", () => {
     if (state.isCalibrating) return;
     const target = Number(btn.dataset.substage);
@@ -1100,10 +1100,10 @@ document.querySelectorAll(".pipe-node").forEach(btn => {
   });
 });
 
-document.querySelectorAll("#speedSegment .seg-btn").forEach(btn => {
+document.querySelectorAll("#speedSegment .seg-item").forEach(btn => {
   btn.addEventListener("click", () => {
     if (state.isCalibrating) return;
-    document.querySelectorAll("#speedSegment .seg-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("#speedSegment .seg-item").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     state.speedMode = btn.dataset.speed;
   });
@@ -1130,7 +1130,7 @@ async function launchCurrentSubstage(btn) {
     });
     state.isCalibrating = true;
     setCalibratingUi(true);
-    setDot("dotStep3", "active");
+    setNavState(3, "active");
     return res;
   }, {
     busyText: "启动中",
@@ -1163,7 +1163,7 @@ window.addEventListener("keydown", ev => {
 });
 
 function updateCalibrationProgress(ev) {
-  document.getElementById("calStatusMsg").textContent = (ev.message || "实时监测曲线").replace(/[·/]/g, " ");
+  document.getElementById("calStatusMsg").textContent = (ev.message || "实时遥测曲线").replace(/[·/]/g, " ");
   document.getElementById("calPercentText").textContent = `${Math.round(ev.overallPercent || 0)}%`;
   document.getElementById("calProgressFill").style.width = `${ev.overallPercent || 0}%`;
   if (ev.convergenceStatus) {
@@ -1180,27 +1180,37 @@ function updateCalibrationProgress(ev) {
       : Math.max(0, ...Object.values(s.fanRpms || { _: 0 }));
     const totalW = (s.cpuPowerW || 0) + (s.gpuPowerW || 0);
     const dba = Number(s.audioDeltaDba || 0);
+    const curDbfs = Number(s.audioDbfsA ?? -70);
 
-    // Update Stage 3-1 1x2 Hero Cards
-    updateHeroActiveRotor(activeRpm, ev.activeFanName || "监测中", ev.activeFanPercent);
-    const heroNoiseEl = document.getElementById("heroNoiseVal");
-    if (heroNoiseEl) heroNoiseEl.innerHTML = `+${dba.toFixed(1)} <small>dBA</small>`;
-    const heroNoiseFill = document.getElementById("heroNoiseFill");
-    if (heroNoiseFill) heroNoiseFill.style.width = `${Math.max(4, Math.min(100, (dba / 22) * 100))}%`;
+    // Stage 3-1 2 Hero Cards
+    updateStage1HeroCards(activeRpm, ev.activeFanName || "扫频监测中", ev.activeFanPercent, dba);
 
-    // Update Stage 3-2 / 3-3 Burn-in Cards
-    document.getElementById("kpiCpuTemp").innerHTML = `${s.cpuTempC.toFixed(1)} <small>°C</small>`;
-    document.getElementById("kpiCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    // Stage 3-2 / 3-3 4 Grouped Cards
+    document.getElementById("gCpuTemp").innerHTML = `${s.cpuTempC.toFixed(1)} <small>°C</small>`;
+    document.getElementById("gCpuPower").innerHTML = s.cpuPowerW > 0 ? `${Math.round(s.cpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("gBoardTag").textContent = s.vrmOrBoardTempC > 0 ? `主板 ${s.vrmOrBoardTempC.toFixed(0)}°C` : "主板 --°C";
+
+    document.getElementById("gGpuTemp").innerHTML = `${s.gpuTempC.toFixed(1)} <small>°C</small>`;
+    document.getElementById("gGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
+    document.getElementById("gGpuHotTag").textContent = s.gpuHotspotC > 0 ? `热点 ${s.gpuHotspotC.toFixed(0)}°C` : "热点 --°C";
+
+    // CPU Performance Multiplier — strictly 2 decimal places!
     if (s.cpuBenchNormalized > 0) {
-      document.getElementById("kpiCpuScore").innerHTML = `${s.cpuBenchNormalized.toFixed(3)} <small>x</small>`;
+      const b = Number(s.cpuBenchNormalized);
+      document.getElementById("gCpuBench").innerHTML = `${b.toFixed(2)} <small>x</small>`;
+      document.getElementById("gBenchDelta").textContent = b >= 1.0
+        ? `高于基准 +${((b - 1) * 100).toFixed(1)}%`
+        : `低于基准 ${((b - 1) * 100).toFixed(1)}%`;
+      document.getElementById("gBenchBar").style.width = `${Math.max(12, Math.min(100, 50 + (b - 1.0) * 900))}%`;
     } else if (s.cpuBenchScore > 0) {
-      document.getElementById("kpiCpuScore").innerHTML = `1.000 <small>x</small>`;
+      document.getElementById("gCpuBench").innerHTML = `1.00 <small>x</small>`;
+      document.getElementById("gBenchDelta").textContent = "基准建立中";
+      document.getElementById("gBenchBar").style.width = "50%";
     }
-    document.getElementById("kpiBoardTemp").innerHTML = s.vrmOrBoardTempC > 0 ? `${s.vrmOrBoardTempC.toFixed(0)} <small>°C</small>` : `-- <small>°C</small>`;
-    document.getElementById("kpiGpuTemp").innerHTML = `${s.gpuTempC.toFixed(1)} <small>°C</small>`;
-    document.getElementById("kpiGpuPower").innerHTML = s.gpuPowerW > 0 ? `${Math.round(s.gpuPowerW)} <small>W</small>` : `-- <small>W</small>`;
-    document.getElementById("kpiActiveRpm").innerHTML = `${Math.round(activeRpm)} <small>RPM</small>`;
-    document.getElementById("kpiNoise").innerHTML = `+${dba.toFixed(1)} <small>dBA</small>`;
+
+    document.getElementById("gActiveRpm").innerHTML = `${Math.round(activeRpm)} <small>RPM</small>`;
+    document.getElementById("gCurNoise").textContent = curDbfs > -95 ? `当前 ${curDbfs.toFixed(1)} dBFS` : "当前 -- dBFS";
+    document.getElementById("gNoiseDelta").innerHTML = `+${dba.toFixed(1)} <small>dBA</small>`;
 
     document.getElementById("railCpuTemp").textContent = `${s.cpuTempC.toFixed(1)} °C`;
     document.getElementById("railGpuTemp").textContent = `${s.gpuTempC.toFixed(1)} °C`;
@@ -1223,9 +1233,8 @@ function handleStageCompleted(data) {
   if (data.fans) state.fans = data.fans.filter(f => !f.isHidden);
   if (data.profile) {
     state.profile = data.profile;
-    // Reset completedStage cleanly on fresh Stage 1 / Stage 2 runs so Stage 3-3 is never skipped!
     state.completedStage = data.stage || data.profile.completedStage || 0;
-    if (state.completedStage < 3) setDot("dotStep4", "");
+    if (state.completedStage < 3) setNavState(4, "");
     (data.profile.fanAcoustics || []).forEach(ac => {
       if (ac.role === "GpuFan") state.placements[ac.fanId] = "Gpu";
       else if (ac.suspectedPump || ac.placement === "Pump") state.placements[ac.fanId] = "Pump";
@@ -1241,13 +1250,13 @@ function handleStageCompleted(data) {
   renderStageReport(data.stage, state.profile);
 
   if (data.stage === 1) {
-    showResultDialog("ok", "阶段 3-1 完成", "声学扫频数据已保存，显卡与水泵已自动锁定，确认其余风扇位置后进入烤机测试。", false);
+    showResultDialog("ok", "阶段 3-1 完成", "声学扫频数据已保存，底噪已完成自校正，确认风扇位置后进入烤机测试。", false);
   } else if (data.stage === 2) {
-    showResultDialog("ok", "阶段 3-2 完成", "烤机散热、CPU 基准性能拐点与主板测温数据已保存，确认后进入波动测绘。", false);
+    showResultDialog("ok", "阶段 3-2 完成", "烤机散热、CPU 性能拐点与双烤风道数据已保存，确认后进入波动测绘。", false);
   } else if (data.stage === 3) {
     state.currentOpt = data.defaultResult;
-    setDot("dotStep3", "ok");
-    setDot("dotStep4", "ok");
+    setNavState(3, "ok");
+    setNavState(4, "ok");
     showResultDialog("ok", "全部测算完成", "三阶段标定已完整保存并生成三档预设曲线。", false);
   }
 
@@ -1259,72 +1268,65 @@ function renderStageReport(stageIdx, profile) {
   if (!profile) { host.classList.add("hidden"); return; }
 
   if (stageIdx === 1 && profile.fanAcoustics?.length) {
-    const cards = profile.fanAcoustics.map(ac => {
-      const isPump = ac.suspectedPump || ac.placement === "Pump" || ac.isLocked;
-      const maxRpm = ac.points?.length ? Math.max(...ac.points.map(p => p.rpm)) : 0;
-      return `
-        <div class="mcard ${isPump ? "mcard-warn" : "mcard-ok"}">
-          <div class="mcard-label"><i data-lucide="${isPump ? "droplets" : "fan"}"></i><span class="trunc">${escapeHtml(ac.fanName)}</span></div>
-          <div class="mcard-val mono">${isPump ? "水泵锁定" : `+${(ac.maxDeltaDba || 0).toFixed(1)}`} <small>${isPump ? "100%" : "dBA"}</small></div>
-          <div class="mcard-label"><span>最高 ${Math.round(maxRpm)} RPM</span></div>
-        </div>`;
-    }).join("");
+    const activeAc = profile.fanAcoustics.filter(a => !a.isLocked && !a.suspectedPump).slice(0, 3);
+    const cells = [
+      `<div class="sum-cell"><span class="sum-k">环境底噪</span><strong class="sum-v mono">${(profile.ambientDbfsA || 0).toFixed(1)} <small>dBFS</small></strong></div>`,
+      ...activeAc.map(ac => `<div class="sum-cell"><span class="sum-k">${escapeHtml(shortFanName(ac.fanName))}</span><strong class="sum-v mono">+${(ac.maxDeltaDba || 0).toFixed(1)} <small>dBA</small></strong></div>`)
+    ].join("");
     host.innerHTML = `
-      <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-1 声学结果</span></div>
-      <div class="report-grid">
-        <div class="mcard">
-          <div class="mcard-label"><i data-lucide="volume-1"></i><span>环境底噪</span></div>
-          <div class="mcard-val mono">${(profile.ambientDbfsA || 0).toFixed(1)} <small>dBFS</small></div>
-        </div>
-        ${cards}
-      </div>`;
+      <div class="card-section-head">
+        <span class="label-lg">阶段 3-1 声学结果</span>
+        <span class="body-sm">底噪已自校正</span>
+      </div>
+      <div class="summary-strip">${cells}</div>`;
     host.classList.remove("hidden");
   } else if (stageIdx === 2 && profile.fanSensitivities?.length) {
-    const cards = profile.fanSensitivities.map(s => `
-      <div class="mcard mcard-ok">
-        <div class="mcard-label"><i data-lucide="wind"></i><span class="trunc">${escapeHtml(s.fanName)}</span></div>
-        <div class="mcard-val mono">-${Math.max(s.cpuCoolingDegPer10Pct, s.gpuCoolingDegPer10Pct, s.vrmCoolingDegPer10Pct || 0).toFixed(2)} <small>°C</small></div>
-        <div class="mcard-label"><span>主导 ${escapeHtml(s.dominantSource)}</span></div>
-      </div>`).join("");
+    const topSens = profile.fanSensitivities.slice(0, 2);
+    const cells = [
+      `<div class="sum-cell"><span class="sum-k">CPU 满载</span><strong class="sum-v mono">${(profile.baseCpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></strong></div>`,
+      `<div class="sum-cell"><span class="sum-k">GPU 满载</span><strong class="sum-v mono">${(profile.baseGpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></strong></div>`,
+      ...topSens.map(s => `<div class="sum-cell"><span class="sum-k">${escapeHtml(shortFanName(s.fanName))}</span><strong class="sum-v mono">-${Math.max(s.cpuCoolingDegPer10Pct, s.gpuCoolingDegPer10Pct, s.boardCoolingDegPer10Pct || 0).toFixed(1)} <small>°C</small></strong></div>`)
+    ].join("");
     host.innerHTML = `
-      <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-2 散热报告</span></div>
-      <div class="report-grid">
-        <div class="mcard"><div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 满载</span></div><div class="mcard-val mono">${(profile.baseCpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></div></div>
-        <div class="mcard"><div class="mcard-label"><i data-lucide="monitor"></i><span>GPU 满载</span></div><div class="mcard-val mono">${(profile.baseGpuLoadBaselineC || 0).toFixed(1)} <small>°C</small></div></div>
-        ${cards}
-      </div>`;
+      <div class="card-section-head">
+        <span class="label-lg">阶段 3-2 散热与性能报告</span>
+        <span class="body-sm">含双烤风道标定</span>
+      </div>
+      <div class="summary-strip">${cells}</div>`;
     host.classList.remove("hidden");
   } else if (stageIdx === 3 && profile.dynamicProfile) {
     const d = profile.dynamicProfile;
     host.innerHTML = `
-      <div class="report-title"><i data-lucide="check-circle-2"></i><span>阶段 3-3 动态延时参数</span></div>
-      <div class="report-grid">
-        <div class="mcard mcard-ok"><div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 滞回</span></div><div class="mcard-val mono">±${d.recommendedCpuHysteresisC.toFixed(1)} <small>°C</small></div></div>
-        <div class="mcard mcard-ok"><div class="mcard-label"><i data-lucide="timer"></i><span>CPU 升速延时</span></div><div class="mcard-val mono">${d.recommendedCpuResponseUpSec} <small>秒</small></div></div>
-        <div class="mcard mcard-ok"><div class="mcard-label"><i data-lucide="monitor"></i><span>GPU 滞回</span></div><div class="mcard-val mono">±${d.recommendedGpuHysteresisC.toFixed(1)} <small>°C</small></div></div>
-        <div class="mcard mcard-ok"><div class="mcard-label"><i data-lucide="timer"></i><span>GPU 升速延时</span></div><div class="mcard-val mono">${d.recommendedGpuResponseUpSec} <small>秒</small></div></div>
+      <div class="card-section-head">
+        <span class="label-lg">阶段 3-3 动态延时参数</span>
+        <span class="body-sm">抑制短脉冲拉风箱</span>
+      </div>
+      <div class="summary-strip">
+        <div class="sum-cell"><span class="sum-k">CPU 滞回</span><strong class="sum-v mono">±${d.recommendedCpuHysteresisC.toFixed(1)} <small>°C</small></strong></div>
+        <div class="sum-cell"><span class="sum-k">CPU 升速延时</span><strong class="sum-v mono">${d.recommendedCpuResponseUpSec} <small>秒</small></strong></div>
+        <div class="sum-cell"><span class="sum-k">GPU 滞回</span><strong class="sum-v mono">±${d.recommendedGpuHysteresisC.toFixed(1)} <small>°C</small></strong></div>
+        <div class="sum-cell"><span class="sum-k">GPU 升速延时</span><strong class="sum-v mono">${d.recommendedGpuResponseUpSec} <small>秒</small></strong></div>
       </div>`;
     host.classList.remove("hidden");
   } else {
     host.classList.add("hidden");
   }
-  renderIcons();
 }
 
-// ==================== Step 4: Curves & Export (Zero Resonance Badges, Zero Slashes/Dots) ====================
+// ==================== Step 4: Curves & Export ====================
 const presetDefaults = {
   Quiet: { noise: 18, temp: 22 },
   Balanced: { noise: 48, temp: 60 },
   Performance: { noise: 85, temp: 94 }
 };
 
-document.querySelectorAll("#presetSegment .seg-btn").forEach(btn => {
+document.querySelectorAll("#presetSegment .seg-item").forEach(btn => {
   btn.addEventListener("click", () => applyPresetUi(btn.dataset.preset, true));
 });
 
 function applyPresetUi(preset, triggerSolve) {
   state.activePreset = preset;
-  document.querySelectorAll("#presetSegment .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.preset === preset));
+  document.querySelectorAll("#presetSegment .seg-item").forEach(b => b.classList.toggle("active", b.dataset.preset === preset));
   const def = presetDefaults[preset];
   if (def) {
     state.noiseTol = def.noise / 100;
@@ -1359,7 +1361,7 @@ function scheduleSolve(overrideSliders) {
     document.getElementById("lblAmbOffset").textContent = `${a >= 0 ? "+" : ""}${a}°C`;
     if (id !== "slAmbOffset") {
       state.activePreset = "Custom";
-      document.querySelectorAll("#presetSegment .seg-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll("#presetSegment .seg-item").forEach(b => b.classList.remove("active"));
     }
     scheduleSolve(true);
   });
@@ -1401,17 +1403,17 @@ function renderOptimizationResult(opt) {
     const iconName = p.isLockedPump ? "droplets" : p.role === "GpuFan" ? "monitor" : "fan";
     const sub = p.isLockedPump ? "恒速 100%" : `${Math.round(p.targetIdlePercent)}% 至 ${Math.round(p.targetLoadPercent)}%`;
     return `
-      <div class="plan-item ${p.fanId === state.selectedFanId ? "active" : ""}" data-id="${escapeHtml(p.fanId)}">
+      <button class="plan-row ${p.fanId === state.selectedFanId ? "active" : ""}" data-id="${escapeHtml(p.fanId)}">
         <i data-lucide="${iconName}"></i>
-        <div class="plan-item-info">
-          <div class="plan-item-name">${escapeHtml(p.fanName)}</div>
-          <div class="plan-item-sub">${escapeHtml(sub)}</div>
+        <div class="plan-row-copy">
+          <div class="plan-row-name">${escapeHtml(p.fanName)}</div>
+          <div class="plan-row-sub mono">${escapeHtml(sub)}</div>
         </div>
-      </div>`;
+      </button>`;
   }).join("");
   renderIcons();
 
-  listEl.querySelectorAll(".plan-item").forEach(el => {
+  listEl.querySelectorAll(".plan-row").forEach(el => {
     el.addEventListener("click", () => {
       state.selectedFanId = el.dataset.id;
       renderOptimizationResult(state.currentOpt);
@@ -1429,20 +1431,28 @@ function renderSelectedPlanDetail(plan) {
   if (!plan) return;
   document.getElementById("selectedFanTitle").textContent = plan.fanName;
   const typePill = document.getElementById("selectedFanCurveType");
-  typePill.className = "status-pill " + (plan.isLockedPump ? "warn" : plan.curveType === "Mix" ? "ok" : "info");
+  typePill.className = plan.isLockedPump ? "m3-chip-neutral" : "m3-chip-tonal";
   typePill.textContent = plan.isLockedPump ? "水泵锁定" : plan.curveType;
 
   const chips = [];
   const c0 = plan.curves && plan.curves[0];
   if (c0) {
-    chips.push(`<span class="status-pill"><i data-lucide="thermometer"></i><span>${escapeHtml(c0.tempSensorName || "主热源")}</span></span>`);
-    chips.push(`<span class="status-pill"><i data-lucide="waves"></i><span>滞回 ±${c0.hysteresisUpC}°C</span></span>`);
-    chips.push(`<span class="status-pill"><i data-lucide="timer"></i><span>升速 ${c0.responseTimeUpSec}秒</span></span>`);
-    chips.push(`<span class="status-pill"><i data-lucide="timer-reset"></i><span>降速 ${c0.responseTimeDownSec}秒</span></span>`);
+    chips.push(`<span class="m3-chip-neutral"><i data-lucide="thermometer"></i><span>${escapeHtml(c0.tempSensorName || "主热源")}</span></span>`);
+    chips.push(`<span class="m3-chip-neutral"><i data-lucide="waves"></i><span>滞回 ±${c0.hysteresisUpC}°C</span></span>`);
+    chips.push(`<span class="m3-chip-neutral"><i data-lucide="timer"></i><span>升速 ${c0.responseTimeUpSec}秒</span></span>`);
+    chips.push(`<span class="m3-chip-neutral"><i data-lucide="timer-reset"></i><span>降速 ${c0.responseTimeDownSec}秒</span></span>`);
+  } else if (plan.isLockedPump) {
+    chips.push(`<span class="m3-chip-neutral"><i data-lucide="lock"></i><span>100% 恒定保护</span></span>`);
   }
   document.getElementById("selectedFanChips").innerHTML = chips.join("");
+
+  const noteEl = document.getElementById("selectedFanNote");
+  if (noteEl) {
+    noteEl.textContent = plan.explanation || "已根据实测热响应与声学数据生成平滑曲线。";
+  }
+
   renderIcons();
-  curveChart.render(plan);
+  requestAnimationFrame(() => curveChart.render(plan));
 }
 
 document.getElementById("btnExportFc").addEventListener("click", e => {
@@ -1488,14 +1498,14 @@ document.getElementById("btnOpenTable").addEventListener("click", () => {
   }).join("");
 
   document.getElementById("tableModalBody").innerHTML = `
-    <table class="param-table">
+    <table class="m3-table">
       <thead><tr><th>通道</th><th>类型</th><th>温度与转速节点</th><th>滞回</th><th>升速延时</th><th>降速延时</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
   document.getElementById("tableModal").classList.remove("hidden");
 });
 
-// ==================== Buttons & Modals ====================
+// ==================== Global Buttons & Modals ====================
 document.getElementById("btnInstallFurMark").addEventListener("click", e => {
   runButtonAction(e.currentTarget, async () => {
     const res = await rpc("installFurMark");
@@ -1558,7 +1568,7 @@ document.getElementById("btnNextTo3").addEventListener("click", () => {
     return;
   }
   if (!state.audioConnected && HAS_WEBVIEW) {
-    showResultDialog("warn", "尚未连接收音设备", "请先连接手机或电脑麦克风，确认顶部「已连接收音设备」亮蓝后再进入测算。", false);
+    showResultDialog("warn", "尚未连接收音设备", "请先连接手机或电脑麦克风，确认顶部收音状态亮蓝后再进入测算。", false);
     return;
   }
   goStep(3);
@@ -1577,11 +1587,11 @@ function showToast(text, type = "info") {
   const host = document.getElementById("toastHost");
   const icon = type === "ok" ? "check-circle-2" : type === "error" ? "alert-circle" : "info";
   const el = document.createElement("div");
-  el.className = `toast ${type}`;
+  el.className = `snackbar ${type}`;
   el.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(text)}</span>`;
   host.appendChild(el);
   renderIcons();
-  setTimeout(() => el.remove(), 3800);
+  setTimeout(() => el.remove(), 3600);
 }
 
 function escapeHtml(s) {
@@ -1593,7 +1603,7 @@ window.addEventListener("resize", () => {
   if (state.step === 3) liveChart.draw();
 });
 
-// ==================== Standalone Browser Preview Mode (when opened directly as index.html) ====================
+// ==================== Standalone Browser Preview Mode ====================
 async function mockPreviewRpc(action, payload) {
   const mockFans = [
     { id: "ADLX/AMD Radeon RX 9070 XT/768/control", name: "AMD Radeon RX 9070 XT", role: "GpuFan", placement: "Gpu", isLocked: false, currentRpm: 1110, currentPercent: 40 },
@@ -1607,42 +1617,36 @@ async function mockPreviewRpc(action, payload) {
   }
   if (action === "getSavedProfile") {
     const sampleOpt = {
-      estimatedFullLoadCpuTempC: 79, estimatedFullLoadGpuTempC: 61, estimatedFullLoadDeltaDba: 8.6,
+      estimatedFullLoadCpuTempC: 79, estimatedFullLoadGpuTempC: 61, estimatedFullLoadDeltaDba: 8.2,
       estimatedCpuClockRetentionPct: 97, estimatedGpuClockRetentionPct: 98,
       fanPlans: [
-        { fanId: mockFans[0].id, fanName: mockFans[0].name, role: "GpuFan", isLockedPump: false, curveType: "Graph", targetIdlePercent: 0, targetLoadPercent: 62, curves: [{ tempSensorName: "GPU Core", hysteresisUpC: 2, responseTimeUpSec: 2, responseTimeDownSec: 4, points: [{ tempC: 35, percent: 0 }, { tempC: 50, percent: 32 }, { tempC: 65, percent: 62 }, { tempC: 80, percent: 88 }] }] },
-        { fanId: mockFans[1].id, fanName: mockFans[1].name, role: "CaseOrRadiator", isLockedPump: false, curveType: "Graph", targetIdlePercent: 25, targetLoadPercent: 72, curves: [{ tempSensorName: "CPU Tdie", hysteresisUpC: 3.5, responseTimeUpSec: 4, responseTimeDownSec: 5, points: [{ tempC: 40, percent: 25 }, { tempC: 62, percent: 48 }, { tempC: 80, percent: 72 }, { tempC: 92, percent: 95 }] }] },
-        { fanId: mockFans[2].id, fanName: mockFans[2].name, role: "Pump", isLockedPump: true, curveType: "Flat", flatPercent: 100, targetIdlePercent: 100, targetLoadPercent: 100, curves: [] },
-        { fanId: mockFans[3].id, fanName: mockFans[3].name, role: "CaseOrRadiator", isLockedPump: false, curveType: "Mix", targetIdlePercent: 25, targetLoadPercent: 58, curves: [{ tempSensorName: "主板热区", hysteresisUpC: 2.5, responseTimeUpSec: 3, responseTimeDownSec: 5, points: [{ tempC: 35, percent: 25 }, { tempC: 48, percent: 45 }, { tempC: 60, percent: 62 }, { tempC: 72, percent: 82 }] }] }
+        { fanId: mockFans[0].id, fanName: mockFans[0].name, role: "GpuFan", isLockedPump: false, curveType: "Graph", targetIdlePercent: 0, targetLoadPercent: 66, explanation: "实测主要为 GPU 降温，兼顾热点安全余量，待机 0% 至满载 66%。", curves: [{ tempSensorName: "GPU Core", hysteresisUpC: 2, responseTimeUpSec: 2, responseTimeDownSec: 4, points: [{ tempC: 35, percent: 0 }, { tempC: 48, percent: 28 }, { tempC: 60, percent: 50 }, { tempC: 72, percent: 66 }, { tempC: 86, percent: 82 }] }] },
+        { fanId: mockFans[1].id, fanName: mockFans[1].name, role: "CaseOrRadiator", isLockedPump: false, curveType: "Graph", targetIdlePercent: 20, targetLoadPercent: 68, explanation: "基于 CPU 多档性能拐点拟合，在效率拐点锚定满载 68%。", curves: [{ tempSensorName: "CPU Tdie", hysteresisUpC: 3.5, responseTimeUpSec: 4, responseTimeDownSec: 5, points: [{ tempC: 40, percent: 20 }, { tempC: 54, percent: 36 }, { tempC: 68, percent: 54 }, { tempC: 80, percent: 68 }, { tempC: 92, percent: 86 }] }] },
+        { fanId: mockFans[2].id, fanName: mockFans[2].name, role: "Pump", isLockedPump: true, curveType: "Flat", flatPercent: 100, targetIdlePercent: 100, targetLoadPercent: 100, explanation: "已锁定为水泵保护通道，恒定 100% 运行保障冷液循环。", curves: [] },
+        { fanId: mockFans[3].id, fanName: mockFans[3].name, role: "CaseOrRadiator", isLockedPump: false, curveType: "Mix", targetIdlePercent: 20, targetLoadPercent: 55, explanation: "双烤实测对主板热区降温有效，生成平滑混合排风曲线。", curves: [{ tempSensorName: "主板热区", hysteresisUpC: 2.5, responseTimeUpSec: 3, responseTimeDownSec: 5, points: [{ tempC: 35, percent: 20 }, { tempC: 45, percent: 36 }, { tempC: 55, percent: 55 }, { tempC: 68, percent: 76 }] }] }
       ]
     };
     return {
       hasProfile: true, completedStage: 3, defaultResult: sampleOpt,
       profile: {
-        completedStage: 3, ambientDbfsA: -71.2, baseCpuLoadBaselineC: 82.4, baseGpuLoadBaselineC: 56.0,
-        fanAcoustics: mockFans.map((f, i) => ({ fanId: f.id, fanName: f.name, role: f.role, placement: f.placement, isLocked: f.isLocked, suspectedPump: f.role === "Pump", maxDeltaDba: [17.7, 12.9, 0.8, 9.3][i], points: [{ rpm: [3164, 2328, 2377, 2090][i] }] })),
+        completedStage: 3, ambientDbfsA: -78.4, baseCpuLoadBaselineC: 79.4, baseGpuLoadBaselineC: 59.0,
+        fanAcoustics: mockFans.map((f, i) => ({ fanId: f.id, fanName: f.name, role: f.role, placement: f.placement, isLocked: f.isLocked, suspectedPump: f.role === "Pump", maxDeltaDba: [16.8, 14.2, 0.8, 11.6][i], points: [{ rpm: [3164, 2328, 2377, 2090][i] }] })),
         fanSensitivities: [
-          { fanId: mockFans[0].id, fanName: mockFans[0].name, cpuCoolingDegPer10Pct: 0, gpuCoolingDegPer10Pct: 2.1, vrmCoolingDegPer10Pct: 0.2, dominantSource: "GPU" },
-          { fanId: mockFans[1].id, fanName: mockFans[1].name, cpuCoolingDegPer10Pct: 1.4, gpuCoolingDegPer10Pct: 0.3, vrmCoolingDegPer10Pct: 0.6, dominantSource: "CPU" },
-          { fanId: mockFans[3].id, fanName: mockFans[3].name, cpuCoolingDegPer10Pct: 0.3, gpuCoolingDegPer10Pct: 0.8, vrmCoolingDegPer10Pct: 1.1, dominantSource: "主板热区" }
+          { fanId: mockFans[0].id, fanName: mockFans[0].name, cpuCoolingDegPer10Pct: 0, gpuCoolingDegPer10Pct: 1.9, boardCoolingDegPer10Pct: 0.2, dominantSource: "Gpu" },
+          { fanId: mockFans[1].id, fanName: mockFans[1].name, cpuCoolingDegPer10Pct: 1.2, gpuCoolingDegPer10Pct: 0.2, boardCoolingDegPer10Pct: 0.4, dominantSource: "Cpu" },
+          { fanId: mockFans[3].id, fanName: mockFans[3].name, cpuCoolingDegPer10Pct: 0.3, gpuCoolingDegPer10Pct: 0.6, boardCoolingDegPer10Pct: 0.9, dominantSource: "Board" }
         ],
         dynamicProfile: { recommendedCpuHysteresisC: 3.5, recommendedCpuResponseUpSec: 4, recommendedGpuHysteresisC: 2.0, recommendedGpuResponseUpSec: 2 }
       }
     };
   }
-  if (action === "setFanPlacement") {
-    return { fanId: payload.fanId, placement: payload.placement };
-  }
-  if (action === "setFanLocked") {
-    return { fanId: payload.fanId, isLocked: payload.isLocked, name: payload.fanId };
-  }
+  if (action === "setFanPlacement") return { fanId: payload.fanId, placement: payload.placement };
+  if (action === "setFanLocked") return { fanId: payload.fanId, isLocked: payload.isLocked, name: payload.fanId };
   if (action === "selectAudio") {
-    setTimeout(() => updateAudioMeter({ dbfsA: -54.2, peakFrequencyHz: 258, source: "手机局域网 HTTPS 预览" }), 200);
-    return { url: "https://192.168.31.96:18443", certUrl: "https://192.168.31.96:18443/cert.crt", qrSvg: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="#fff"/><rect x="10" y="10" width="26" height="26" fill="#0f172a"/><rect x="15" y="15" width="16" height="16" fill="#fff"/><rect x="19" y="19" width="8" height="8" fill="#0f172a"/><rect x="64" y="10" width="26" height="26" fill="#0f172a"/><rect x="69" y="15" width="16" height="16" fill="#fff"/><rect x="73" y="19" width="8" height="8" fill="#0f172a"/><rect x="10" y="64" width="26" height="26" fill="#0f172a"/><rect x="15" y="69" width="16" height="16" fill="#fff"/><rect x="19" y="73" width="8" height="8" fill="#0f172a"/><rect x="44" y="44" width="12" height="12" fill="#0f172a"/><rect x="64" y="64" width="12" height="12" fill="#0f172a"/><rect x="78" y="78" width="12" height="12" fill="#0f172a"/></svg>` };
+    setTimeout(() => updateAudioMeter({ dbfsA: -54.2, peakFrequencyHz: 258, source: "手机局域网 HTTPS 预览" }), 180);
+    return { url: "https://192.168.31.96:18443", certUrl: "https://192.168.31.96:18443/cert.crt", qrSvg: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="#ffffff"/><rect x="8" y="8" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="13" y="13" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="17" y="17" width="8" height="8" fill="#1f1f1f"/><rect x="66" y="8" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="71" y="13" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="75" y="17" width="8" height="8" fill="#1f1f1f"/><rect x="8" y="66" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="13" y="71" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="17" y="75" width="8" height="8" fill="#1f1f1f"/><rect x="44" y="44" width="12" height="12" rx="2" fill="#0b57d0"/><rect x="64" y="64" width="14" height="14" rx="2" fill="#1f1f1f"/></svg>` };
   }
-  if (action === "confirmPumpChannel") {
-    return { confirmed: true, fanId: payload.fanId, name: payload.fanId, fans: mockFans };
-  }
+  if (action === "confirmPumpChannel") return { confirmed: true, fanId: payload.fanId, name: payload.fanId, fans: mockFans };
   if (action === "solveCurves") {
     const saved = await mockPreviewRpc("getSavedProfile");
     return saved.defaultResult;
@@ -1676,7 +1680,7 @@ async function mockPreviewRpc(action, payload) {
       });
       if (state.completedStage >= 3) {
         state.currentOpt = saved.defaultResult;
-        setDot("dotStep4", "ok");
+        setNavState(4, "ok");
         document.getElementById("btnLoadSaved").classList.remove("hidden");
       }
       renderChassisAndDock();
@@ -1684,34 +1688,34 @@ async function mockPreviewRpc(action, payload) {
     }
   } catch { }
 
-  // Show onboarding guide on first launch (or always in standalone browser preview!)
   if (!HAS_WEBVIEW || !localStorage.getItem("autofan_guide_seen")) {
     openOnboardingModal(1);
   }
 
-  // In standalone browser preview, populate live chart & KPI cards so the user immediately sees the full effect!
   if (!HAS_WEBVIEW) {
-    updateAudioMeter({ dbfsA: -58.4, peakFrequencyHz: 258, source: "手机局域网 HTTPS 预览" });
+    updateAudioMeter({ dbfsA: -54.2, peakFrequencyHz: 258, source: "手机局域网 HTTPS 预览" });
     document.getElementById("railCpuTemp").textContent = "68.5 °C";
     document.getElementById("railGpuTemp").textContent = "56.0 °C";
-    updateHeroActiveRotor(2120, "顶部冷排风扇 #1", 80);
-    document.getElementById("heroNoiseVal").innerHTML = `+8.4 <small>dBA</small>`;
-    document.getElementById("heroNoiseFill").style.width = "42%";
-    document.getElementById("kpiCpuTemp").innerHTML = `68.5 <small>°C</small>`;
-    document.getElementById("kpiCpuPower").innerHTML = `174 <small>W</small>`;
-    document.getElementById("kpiCpuScore").innerHTML = `1.007 <small>x</small>`;
-    document.getElementById("kpiBoardTemp").innerHTML = `44 <small>°C</small>`;
-    document.getElementById("kpiGpuTemp").innerHTML = `56.0 <small>°C</small>`;
-    document.getElementById("kpiGpuPower").innerHTML = `339 <small>W</small>`;
-    document.getElementById("kpiActiveRpm").innerHTML = `2120 <small>RPM</small>`;
-    document.getElementById("kpiNoise").innerHTML = `+8.4 <small>dBA</small>`;
-    for (let i = 0; i < 28; i++) {
+    updateStage1HeroCards(2352, "等待扫频", null, 0.0);
+    document.getElementById("gCpuTemp").innerHTML = `76.4 <small>°C</small>`;
+    document.getElementById("gCpuPower").innerHTML = `168 <small>W</small>`;
+    document.getElementById("gBoardTag").textContent = "主板 45°C";
+    document.getElementById("gGpuTemp").innerHTML = `59.0 <small>°C</small>`;
+    document.getElementById("gGpuPower").innerHTML = `339 <small>W</small>`;
+    document.getElementById("gGpuHotTag").textContent = "热点 84°C";
+    document.getElementById("gCpuBench").innerHTML = `1.01 <small>x</small>`;
+    document.getElementById("gBenchDelta").textContent = "基准 1.00x";
+    document.getElementById("gBenchBar").style.width = "64%";
+    document.getElementById("gActiveRpm").innerHTML = `2120 <small>RPM</small>`;
+    document.getElementById("gCurNoise").textContent = "当前 -62.1 dBFS";
+    document.getElementById("gNoiseDelta").innerHTML = `+8.4 <small>dBA</small>`;
+    for (let i = 0; i < 32; i++) {
       liveChart.push(
-        42 + Math.min(44, i * 1.9 + Math.sin(i * 0.4) * 1.5),
-        36 + Math.min(26, i * 1.1),
-        1.2 + Math.min(11, i * 0.38),
-        900 + Math.min(1500, i * 58),
-        90 + Math.min(360, i * 14)
+        42 + Math.min(40, i * 1.4 + Math.sin(i * 0.4) * 1.2),
+        36 + Math.min(24, i * 0.85),
+        1.0 + Math.min(10.5, i * 0.34),
+        850 + Math.min(1450, i * 48),
+        90 + Math.min(380, i * 12)
       );
     }
   }
