@@ -269,6 +269,65 @@ public sealed class LhmHardwareBackend : IHardwareBackend
             });
         }
 
+        // 2B. Out-of-box Zero-RPM Fan Wake-Probe: when no FanControl config exists, briefly pulse 0-RPM motherboard headers
+        // to 55% for 1.8s so real Zero-RPM case fans stopped by BIOS (e.g. Back Fan #6) are discovered while empty headers stay hidden!
+        if (FanControlDiscovery.IsAdministrator())
+        {
+            var zeroRpmCandidates = _fans
+                .Where(f => f.IsHidden && f.Role != FanRole.GpuFan && !string.IsNullOrEmpty(f.PairedRpmSensorId) && _controlSensors.ContainsKey(f.Id))
+                .ToList();
+
+            if (zeroRpmCandidates.Count > 0)
+            {
+                _log.Info("Hardware", $"正在对 {zeroRpmCandidates.Count} 个当前 0 RPM 主板接口执行 1.8s 零转速停转唤醒探测...");
+                var probedSensors = new List<ISensor>();
+                try
+                {
+                    foreach (var cand in zeroRpmCandidates)
+                    {
+                        if (_controlSensors.TryGetValue(cand.Id, out var ctrlSensor) && ctrlSensor.Control != null)
+                        {
+                            try { ctrlSensor.Control.SetSoftware(55f); probedSensors.Add(ctrlSensor); } catch { }
+                        }
+                    }
+
+                    if (probedSensors.Count > 0)
+                    {
+                        Thread.Sleep(1800);
+                        lock (_sync)
+                        {
+                            foreach (var hw in _computer.Hardware.Where(h => h.HardwareType == HardwareType.Motherboard))
+                            {
+                                try { hw.Update(); foreach (var sub in hw.SubHardware) sub.Update(); } catch { }
+                            }
+                        }
+
+                        foreach (var cand in zeroRpmCandidates)
+                        {
+                            if (cand.PairedRpmSensorId != null && _rpmSensors.TryGetValue(cand.PairedRpmSensorId, out var rpmS))
+                            {
+                                float wokenRpm = rpmS.Value ?? 0f;
+                                if (wokenRpm > 100f)
+                                {
+                                    cand.IsHidden = false;
+                                    cand.IsAvailable = true;
+                                    cand.CurrentRpm = wokenRpm;
+                                    _log.Info("Hardware", $"唤醒探测发现零转速风扇: [{cand.Name}] ({wokenRpm:F0} RPM)");
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    foreach (var s in probedSensors)
+                    {
+                        try { s.Control?.SetDefault(); } catch { }
+                    }
+                }
+            }
+        }
+
         PumpDetector.ApplyDetection(_fans, _optionalFcConfig?.FlatCurvePercents);
 
         foreach (var f in _fans)
