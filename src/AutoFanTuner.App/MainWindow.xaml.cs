@@ -75,7 +75,7 @@ public partial class MainWindow : Window
         try
         {
             var hwnd = new WindowInteropHelper(this).Handle;
-            int useDark = 1;
+            int useDark = 0; // Material 3 Light title bar
             DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int));
         }
         catch { }
