@@ -27,6 +27,8 @@ public sealed class WebViewBridge : IDisposable
     private readonly CoreWebView2 _webView;
     private readonly Dispatcher _dispatcher;
     private readonly string _wwwroot;
+    private readonly Action<string, string>? _onNotifyAttention;
+    private readonly Action? _onClearAttention;
     private readonly AppLogger _log = AppLogger.Shared;
 
     private IHardwareBackend? _backend;
@@ -50,15 +52,22 @@ public sealed class WebViewBridge : IDisposable
     private bool _pausedFanControlForCalibration;
     private bool _externalPumpConfirmed;
 
-    private Timer? _livePollTimer;
+    private System.Threading.Timer? _livePollTimer;
     private int _pollingBusy;
     private volatile bool _isCalibrating;
 
-    public WebViewBridge(CoreWebView2 webView, Dispatcher dispatcher, string wwwroot)
+    public WebViewBridge(
+        CoreWebView2 webView,
+        Dispatcher dispatcher,
+        string wwwroot,
+        Action<string, string>? onNotifyAttention = null,
+        Action? onClearAttention = null)
     {
         _webView = webView;
         _dispatcher = dispatcher;
         _wwwroot = wwwroot;
+        _onNotifyAttention = onNotifyAttention;
+        _onClearAttention = onClearAttention;
 
         _log.EntryLogged += OnLogEntry;
         _log.Info("App", $"AutoFan Tuner 启动 (日志路径: {_log.CurrentLogFile})");
@@ -67,7 +76,7 @@ public sealed class WebViewBridge : IDisposable
         _mobileAudio.SampleReceived += OnAudioSample;
 
         // Non-reentrant 1500ms live telemetry poller (completely paused during calibration)
-        _livePollTimer = new Timer(_ => PollLiveTelemetry(), null, 1800, 1500);
+        _livePollTimer = new System.Threading.Timer(_ => PollLiveTelemetry(), null, 1800, 1500);
     }
 
     public void HandleWebMessage(string rawJson)
@@ -99,6 +108,7 @@ public sealed class WebViewBridge : IDisposable
                     "startPumpLocator" => await HandleStartPumpLocatorAsync(),
                     "stopPumpLocator" => HandleStopPumpLocator(),
                     "pulseFanChannel" => await HandlePulseFanChannelAsync(payload),
+                    "holdFanFullSpeed" => await HandleHoldFanFullSpeedAsync(payload),
                     "confirmPumpChannel" => HandleConfirmPumpChannel(payload),
                     "selectAudio" => await HandleSelectAudioAsync(payload),
                     "pushMobileAudio" => HandlePushMobileAudio(payload),
@@ -281,7 +291,10 @@ public sealed class WebViewBridge : IDisposable
 
         // If Stage 3-1 is paused waiting for this fan's placement, immediately resume sweeping the next fan!
         if (placement != FanPlacement.Unassigned)
+        {
             _activeOrchestrator?.NotifyFanPlaced(fanId);
+            _onClearAttention?.Invoke();
+        }
 
         if (_currentProfile != null)
             ProfileStorage.SaveCheckpoint(_currentProfile);
@@ -376,6 +389,18 @@ public sealed class WebViewBridge : IDisposable
                 if (pausedFc) ResumeFanControlIfPaused();
             }
         }
+    }
+
+    private async Task<object> HandleHoldFanFullSpeedAsync(JsonElement payload)
+    {
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        if (!FanControlDiscovery.IsAdministrator())
+            throw new InvalidOperationException("需要管理员权限才能控制风扇转速。");
+
+        var fanId = payload.GetProperty("fanId").GetString() ?? "";
+        var orch = _activeOrchestrator ?? new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+        await orch.HoldSingleFanAtFullSpeedAsync(fanId, CancellationToken.None);
+        return new { holding = true, fanId };
     }
 
     private object HandleConfirmPumpChannel(JsonElement payload)
@@ -583,7 +608,11 @@ public sealed class WebViewBridge : IDisposable
 
         _activeOrchestrator = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
         _activeOrchestrator.ProgressUpdated += ev => PushEvent("calibrationProgress", ev);
-        _activeOrchestrator.PlacementPromptRequested += ev => PushEvent("awaitFanPlacement", ev);
+        _activeOrchestrator.PlacementPromptRequested += ev =>
+        {
+            PushEvent("awaitFanPlacement", ev);
+            _onNotifyAttention?.Invoke("请定位风扇", $"已完成 {ev.FanName} 扫频，请将其拖入左侧机箱对应位置以继续。");
+        };
 
         _ = Task.Run(async () =>
         {
@@ -923,6 +952,7 @@ public sealed class WebViewBridge : IDisposable
 
     public void RequestEmergencyStop()
     {
+        _onClearAttention?.Invoke();
         try { _pumpCts?.Cancel(); } catch { }
         try { _calCts?.Cancel(); } catch { }
         _cpuStress.Stop();

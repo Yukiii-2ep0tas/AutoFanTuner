@@ -77,6 +77,7 @@ public sealed class CalibrationOrchestrator
     private double _cpuBenchRefScore;
     private TaskCompletionSource<bool>? _placementWaitTcs;
     private string? _waitingPlacementFanId;
+    private volatile bool _holdingFullSpeedForPlacement;
     private readonly Dictionary<string, double> _userAnnoyanceMarks = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<CalibrationProgressEvent>? ProgressUpdated;
@@ -225,6 +226,19 @@ public sealed class CalibrationOrchestrator
         {
             await _hw.RestoreDefaultsAsync();
         }
+    }
+
+    /// <summary>
+    /// Holds a single fan at 100% speed continuously during Stage 3-1 placement pause until user drags & places the fan.
+    /// </summary>
+    public async Task HoldSingleFanAtFullSpeedAsync(string fanId, CancellationToken ct)
+    {
+        var target = _hw.GetFans().FirstOrDefault(f => !f.IsHidden && f.IsAvailable && f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase));
+        if (target == null) return;
+
+        _holdingFullSpeedForPlacement = true;
+        _log.Info("Placement", $"用户点击「再吹一下」：将 [{target.Name}] 拉满至 100% 并持续保持，等待拖入定位后自动取消");
+        await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 100f }, ct);
     }
 
     /// <summary>
@@ -789,6 +803,17 @@ public sealed class CalibrationOrchestrator
                     ac.Role = fan.Role;
                     ac.IsLocked = fan.IsLocked;
                     if (fan.Placement == FanPlacement.Pump) floorCommands[fan.Id] = 100f;
+
+                    // If user clicked "再吹一下" (100% continuous hold), immediately cancel 100% and settle back to floor before sweeping next fan!
+                    if (_holdingFullSpeedForPlacement)
+                    {
+                        _holdingFullSpeedForPlacement = false;
+                        _log.Info("Placement", $"[{fan.Name}] 已完成拖放定位，立即取消 100% 全速并恢复底速");
+                        await SetAndWaitFansSettledAsync(
+                            floorCommands, new List<FanControlChannel> { fan },
+                            "阶段 3-1 声学扫频", $"{fan.Name} 恢复底速", donePct, ct,
+                            stage1IdleCpuGuardC: (isWaterCooling && !_fastSimulationTiming) ? stage1IdleCpuGuardC : null);
+                    }
                 }
             }
 

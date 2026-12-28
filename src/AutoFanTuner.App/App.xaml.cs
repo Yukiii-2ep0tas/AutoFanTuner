@@ -2,7 +2,7 @@ using System.Windows;
 
 namespace AutoFanTuner.App;
 
-public partial class App : Application
+public partial class App : System.Windows.Application
 {
     public static event Action? EmergencyCleanupRequested;
 
@@ -13,7 +13,7 @@ public partial class App : Application
         DispatcherUnhandledException += (_, args) =>
         {
             TriggerEmergencyCleanup();
-            MessageBox.Show($"程序遇到未预期异常，已安全停止负载并归还风扇控制权：\n{args.Exception.Message}",
+            System.Windows.MessageBox.Show($"程序遇到未预期异常，已安全停止负载并归还风扇控制权：\n{args.Exception.Message}",
                 "AutoFan Tuner 安全保护", MessageBoxButton.OK, MessageBoxImage.Warning);
             args.Handled = true;
         };

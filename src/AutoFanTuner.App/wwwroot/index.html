@@ -371,18 +371,6 @@
           </div>
         </div>
 
-        <!-- Stage 3-1 Drag-Pause Gate Prompt (shown when awaiting user placement after a fan sweep) -->
-        <div class="placement-prompt-bar hidden" id="placementPromptBar">
-          <div class="placement-prompt-copy">
-            <i data-lucide="move"></i>
-            <span id="placementPromptMsg">已完成扫频，请将高亮风扇拖入机箱对应位置以继续</span>
-          </div>
-          <button class="m3-btn m3-btn-tonal m3-btn-sm" id="btnRelistenFan">
-            <i data-lucide="wind"></i>
-            <span>再吹 4 秒</span>
-          </button>
-        </div>
-
         <!-- Clean 2-Column Workspace -->
         <div class="page-body cal-layout">
           <!-- LEFT: Clean Minimalist 5-Zone Chassis Blueprint + Draggable Fan Dock -->
@@ -791,6 +779,24 @@
             <i data-lucide="arrow-right"></i>
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FAN PLACEMENT FLOATING DIALOG (Non-blocking on Left Chassis) ==================== -->
+  <div class="placement-popup-layer hidden" id="placementPromptBar">
+    <div class="m3-dialog placement-dialog">
+      <div class="result-icon ok">
+        <i data-lucide="move"></i>
+      </div>
+      <h2>请定位风扇</h2>
+      <div class="body-sm result-msg" id="placementPromptMsg">已完成扫频，请将左侧高亮风扇拖入机箱对应位置以继续</div>
+      <div class="placement-hold-note hidden" id="placementHoldNote">当前已保持 100% 满速，拖入机箱定位后自动降速</div>
+      <div class="dialog-footer center">
+        <button class="m3-btn m3-btn-filled m3-btn-lg" id="btnRelistenFan">
+          <i data-lucide="wind"></i>
+          <span>再吹一下</span>
+        </button>
       </div>
     </div>
   </div>

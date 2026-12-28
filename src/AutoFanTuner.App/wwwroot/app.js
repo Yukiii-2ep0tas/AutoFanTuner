@@ -244,7 +244,7 @@ function handleBackendEvent(name, data) {
     state.isCalibrating = false;
     state.activeSweepingFanId = null;
     state.awaitingPlacementFanId = null;
-    document.getElementById("placementPromptBar")?.classList.add("hidden");
+    resetPlacementPopupUi();
     setCalibratingUi(false);
     setNavState(3, "warn");
     setStepHint("已中止测算");
@@ -931,7 +931,7 @@ async function assignFanPlacement(fanId, placement) {
 
   if (state.awaitingPlacementFanId && state.awaitingPlacementFanId === fanId && placement !== "Unassigned") {
     state.awaitingPlacementFanId = null;
-    document.getElementById("placementPromptBar")?.classList.add("hidden");
+    resetPlacementPopupUi();
   }
 
   renderFanList(state.fans);
@@ -940,12 +940,24 @@ async function assignFanPlacement(fanId, placement) {
   if (state.profile && state.completedStage >= 1 && state.subStage === 1) renderStageReport(1, state.profile);
 }
 
+function resetPlacementPopupUi() {
+  document.getElementById("placementPromptBar")?.classList.add("hidden");
+  document.getElementById("placementHoldNote")?.classList.add("hidden");
+  const btn = document.getElementById("btnRelistenFan");
+  if (btn) {
+    btn.disabled = false;
+    btn.className = "m3-btn m3-btn-filled m3-btn-lg";
+    btn.innerHTML = `<i data-lucide="wind"></i><span>再吹一下</span>`;
+  }
+}
+
 function handleAwaitFanPlacement(ev) {
   if (!ev || !ev.fanId) return;
   state.awaitingPlacementFanId = ev.fanId;
+  resetPlacementPopupUi();
   const bar = document.getElementById("placementPromptBar");
   const msg = document.getElementById("placementPromptMsg");
-  if (msg) msg.textContent = `已完成 ${shortFanName(ev.fanName)} 扫频，请拖入机箱对应位置以继续`;
+  if (msg) msg.textContent = `已完成 ${shortFanName(ev.fanName)} 扫频，请将左侧高亮风扇拖入机箱对应位置以继续`;
   if (bar) bar.classList.remove("hidden");
   setStepHint(`等待拖入机箱定位：${shortFanName(ev.fanName)}`);
   renderChassisAndDock();
@@ -953,16 +965,21 @@ function handleAwaitFanPlacement(ev) {
 }
 
 document.getElementById("btnRelistenFan").addEventListener("click", e => {
+  const btn = e.currentTarget;
   const targetId = state.awaitingPlacementFanId || state.activeSweepingFanId;
   if (!targetId) return;
-  runButtonAction(e.currentTarget, () => rpc("pulseFanChannel", {
-    fanId: targetId,
-    highPct: 80,
-    lowPct: -1,
-    holdMs: 4000
-  }), {
-    busyText: "吹风中",
-    errorTitle: "试吹失败"
+  runButtonAction(btn, async () => {
+    await rpc("holdFanFullSpeed", { fanId: targetId });
+    return true;
+  }, {
+    busyText: "加速中",
+    errorTitle: "拉升转速失败"
+  }).then(() => {
+    btn.disabled = true;
+    btn.className = "m3-btn m3-btn-tonal m3-btn-lg";
+    btn.innerHTML = `<i data-lucide="fan" class="spin"></i><span>100% 持续运行中</span>`;
+    document.getElementById("placementHoldNote")?.classList.remove("hidden");
+    renderIcons();
   }).catch(() => {});
 });
 
@@ -1285,7 +1302,7 @@ function handleStageCompleted(data) {
   state.isCalibrating = false;
   state.activeSweepingFanId = null;
   state.awaitingPlacementFanId = null;
-  document.getElementById("placementPromptBar")?.classList.add("hidden");
+  resetPlacementPopupUi();
 
   if (data.fans) state.fans = data.fans.filter(f => !f.isHidden);
   if (data.profile) {
