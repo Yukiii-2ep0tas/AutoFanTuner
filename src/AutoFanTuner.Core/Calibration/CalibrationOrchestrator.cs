@@ -20,6 +20,28 @@ public sealed class CalibrationProgressEvent
     public TelemetrySnapshot? Telemetry { get; set; }
 }
 
+public sealed class FanPlacementPromptEvent
+{
+    public string FanId { get; set; } = string.Empty;
+    public string FanName { get; set; } = string.Empty;
+    public double MaxRpm { get; set; }
+    public double MaxDeltaDba { get; set; }
+}
+
+public sealed class PumpLocatorProgressEvent
+{
+    public string? ActiveFanId { get; set; }
+    public string? ActiveFanName { get; set; }
+    public string Phase { get; set; } = string.Empty;
+    public double TargetPercent { get; set; }
+    public double CurrentRpm { get; set; }
+    public double CpuTempC { get; set; }
+    public double OverallPercent { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public List<string> SuspectedPumpIds { get; set; } = new();
+    public bool Finished { get; set; }
+}
+
 public sealed class PreflightAudioResult
 {
     public bool Passed { get; set; }
@@ -53,9 +75,199 @@ public sealed class CalibrationOrchestrator
     private double _ambientDbfsA = -55.0;
     private bool _hasAmbientBaseline;
     private double _cpuBenchRefScore;
+    private TaskCompletionSource<bool>? _placementWaitTcs;
+    private string? _waitingPlacementFanId;
     private readonly Dictionary<string, double> _userAnnoyanceMarks = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<CalibrationProgressEvent>? ProgressUpdated;
+    public event Action<FanPlacementPromptEvent>? PlacementPromptRequested;
+    public event Action<PumpLocatorProgressEvent>? PumpLocatorProgressUpdated;
+
+    public void NotifyFanPlaced(string fanId)
+    {
+        if (!string.IsNullOrEmpty(_waitingPlacementFanId) &&
+            _waitingPlacementFanId.Equals(fanId, StringComparison.OrdinalIgnoreCase))
+        {
+            _log.Info("Placement", $"收到用户拖放定位确认 [{fanId}]，自动继续下一把风扇扫频");
+            _placementWaitTcs?.TrySetResult(true);
+        }
+    }
+
+    /// <summary>
+    /// Guided Water-Pump Locator: sequentially pulses each non-GPU motherboard fan channel 100% -> 20% -> 85%
+    /// while keeping other motherboard channels safe at 75% and watching CPU idle temperature for pump-stall spikes.
+    /// </summary>
+    public async Task<List<string>> RunPumpLocatorGuideAsync(CancellationToken ct)
+    {
+        var candidates = _hw.GetFans()
+            .Where(f => !f.IsHidden && f.IsAvailable && f.Role != FanRole.GpuFan && !f.IsReadOnlyObservation)
+            .ToList();
+        var suspected = new List<string>();
+        if (candidates.Count == 0)
+        {
+            PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent { Finished = true, OverallPercent = 100, Message = "未找到可测试的主板风扇通道" });
+            return suspected;
+        }
+
+        _log.Info("PumpLocator", $"启动水泵自动轮测向导 (100% -> 20%)，候选主板通道数: {candidates.Count}");
+        var baseSnap = ReadAugmentedSnapshot(double.NaN);
+        float baseCpuC = baseSnap.CpuTempC;
+        float cpuGuardC = Math.Clamp(baseCpuC + 8f, 68f, 76f);
+
+        try
+        {
+            // Keep all non-tested motherboard channels safely spinning at 75% so we never starve an unidentified pump!
+            var safeMap = candidates.ToDictionary(f => f.Id, _ => 75f);
+            await _hw.SetAllFanSpeedsAsync(safeMap, ct);
+            await DelayScaledAsync(1200, ct);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var fan = candidates[i];
+                double basePct = 100.0 * i / candidates.Count;
+                double midPct = 100.0 * (i + 0.5) / candidates.Count;
+                double endPct = 100.0 * (i + 1.0) / candidates.Count;
+
+                // 1) High speed 100%
+                var highCmds = new Dictionary<string, float>(safeMap) { [fan.Id] = 100f };
+                await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+                int highMs = _fastSimulationTiming ? 80 : 4200;
+                int stepMs = _fastSimulationTiming ? 40 : 450;
+                for (int elapsed = 0; elapsed < highMs; elapsed += stepMs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(stepMs, ct);
+                    var snap = ReadAugmentedSnapshot(double.NaN);
+                    double rpm = snap.FanRpms.TryGetValue(fan.Id, out var r) ? r : 0;
+                    PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+                    {
+                        ActiveFanId = fan.Id,
+                        ActiveFanName = fan.Name,
+                        Phase = "100%",
+                        TargetPercent = 100,
+                        CurrentRpm = Math.Round(rpm, 0),
+                        CpuTempC = Math.Round(snap.CpuTempC, 1),
+                        OverallPercent = Math.Round(basePct + (midPct - basePct) * ((double)elapsed / highMs), 1),
+                        Message = $"正在拉满 {fan.Name} 至 100% 转速，请听声音变化",
+                        SuspectedPumpIds = new List<string>(suspected)
+                    });
+                }
+
+                // 2) Low speed 20% with live CPU idle spike guard
+                var lowCmds = new Dictionary<string, float>(safeMap) { [fan.Id] = 20f };
+                await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
+                int lowMs = _fastSimulationTiming ? 80 : 4200;
+                bool spiked = false;
+                for (int elapsed = 0; elapsed < lowMs; elapsed += stepMs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(stepMs, ct);
+                    var snap = ReadAugmentedSnapshot(double.NaN);
+                    double rpm = snap.FanRpms.TryGetValue(fan.Id, out var r) ? r : 0;
+
+                    if (!_fastSimulationTiming && (snap.CpuTempC >= cpuGuardC || snap.CpuTempC >= baseCpuC + 7.0f))
+                    {
+                        spiked = true;
+                        if (!suspected.Contains(fan.Id)) suspected.Add(fan.Id);
+                        _log.Warn("PumpLocator", $"[{fan.Name}] 降至 20% 后 CPU 升至 {snap.CpuTempC:F1}°C (基准 {baseCpuC:F1}°C)，立即恢复 100% 并标为强烈疑似水泵");
+                        var rescue = new Dictionary<string, float>(safeMap) { [fan.Id] = 100f };
+                        await _hw.SetAllFanSpeedsAsync(rescue, ct);
+                        PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+                        {
+                            ActiveFanId = fan.Id,
+                            ActiveFanName = fan.Name,
+                            Phase = "温升保护",
+                            TargetPercent = 100,
+                            CurrentRpm = Math.Round(rpm, 0),
+                            CpuTempC = Math.Round(snap.CpuTempC, 1),
+                            OverallPercent = Math.Round(endPct, 1),
+                            Message = $"{fan.Name} 降速后 CPU 快速升温，高度疑似水泵，已自动拉回 100%",
+                            SuspectedPumpIds = new List<string>(suspected)
+                        });
+                        await DelayScaledAsync(1500, ct);
+                        break;
+                    }
+
+                    PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+                    {
+                        ActiveFanId = fan.Id,
+                        ActiveFanName = fan.Name,
+                        Phase = "20%",
+                        TargetPercent = 20,
+                        CurrentRpm = Math.Round(rpm, 0),
+                        CpuTempC = Math.Round(snap.CpuTempC, 1),
+                        OverallPercent = Math.Round(midPct + (endPct - midPct) * ((double)elapsed / lowMs), 1),
+                        Message = $"正在将 {fan.Name} 降至 20% 转速，对比风声变化",
+                        SuspectedPumpIds = new List<string>(suspected)
+                    });
+                }
+
+                // 3) Always restore current channel to safe 85% before advancing
+                if (!spiked)
+                {
+                    safeMap[fan.Id] = 85f;
+                    await _hw.SetAllFanSpeedsAsync(safeMap, ct);
+                    await DelayScaledAsync(600, ct);
+                }
+            }
+
+            PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+            {
+                Finished = true,
+                OverallPercent = 100,
+                Message = "全部通道轮测完成，请点击对应通道的「设为水泵」",
+                SuspectedPumpIds = new List<string>(suspected)
+            });
+            return suspected;
+        }
+        finally
+        {
+            await _hw.RestoreDefaultsAsync();
+        }
+    }
+
+    /// <summary>
+    /// Pulses a single fan channel for ear-based identification (used by Pump Locator single-fan test & Stage 3-1 "Re-listen").
+    /// </summary>
+    public async Task PulseSingleFanAsync(string fanId, float highPct, float lowPct, int holdMs, bool keepLowAfter, CancellationToken ct)
+    {
+        var allFans = _hw.GetFans().Where(f => !f.IsHidden && f.IsAvailable && !f.IsReadOnlyObservation).ToList();
+        var target = allFans.FirstOrDefault(f => f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase));
+        if (target == null) return;
+
+        var baseSnap = ReadAugmentedSnapshot(double.NaN);
+        float baseCpuC = baseSnap.CpuTempC;
+        int scaledHold = _fastSimulationTiming ? 60 : Math.Clamp(holdMs, 1500, 6000);
+
+        var highCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(highPct, 20f, 100f) };
+        await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+        await Task.Delay(scaledHold, ct);
+
+        if (lowPct >= 0)
+        {
+            var lowCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(lowPct, 0f, 100f) };
+            await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
+            int step = _fastSimulationTiming ? 30 : 400;
+            for (int e = 0; e < scaledHold; e += step)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(step, ct);
+                var s = ReadAugmentedSnapshot(double.NaN);
+                if (!_fastSimulationTiming && s.CpuTempC >= Math.Clamp(baseCpuC + 8f, 70f, 78f))
+                    break;
+            }
+        }
+
+        if (keepLowAfter)
+        {
+            await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 20f }, ct);
+        }
+        else
+        {
+            await _hw.RestoreDefaultsAsync();
+        }
+    }
 
     public CalibrationOrchestrator(
         IHardwareBackend hw,
@@ -538,6 +750,46 @@ public sealed class CalibrationOrchestrator
 
                 _log.Info("Stage1", $"完成 [{fan.Name}]: Start={ac.StartPercent}%, RPM=[{minRpm:F0}..{maxRpm:F0}], MaxΔdBA=+{ac.MaxDeltaDba:F1}, Pump={ac.SuspectedPump}");
                 profile.FanAcoustics.Add(ac);
+
+                // Interactive Placement Gate: if user dragged this fan during sweep, continue seamlessly;
+                // otherwise pause briefly and prompt user to drag it onto the chassis map before sweeping the next fan!
+                bool needsPlacementWait = !_fastSimulationTiming &&
+                                          _hw.Mode != ControlBackendMode.Simulated &&
+                                          fan.Role != FanRole.GpuFan &&
+                                          fan.Role != FanRole.Pump &&
+                                          !ac.SuspectedPump &&
+                                          fan.Placement == FanPlacement.Unassigned;
+                if (needsPlacementWait)
+                {
+                    _waitingPlacementFanId = fan.Id;
+                    _placementWaitTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    double donePct = 15.0 + 82.0 * ((fIdx + 1.0) / Math.Max(1, controllableFans.Count));
+                    _log.Info("Placement", $"[{fan.Name}] 扫频结束时尚未拖入机箱，暂停等待用户定位...");
+                    Emit("阶段 3-1 声学扫频", $"请将 {fan.Name} 拖入左侧机箱位置后继续", donePct, ReadAugmentedSnapshot(_ambientDbfsA), "等待拖入定位");
+                    PlacementPromptRequested?.Invoke(new FanPlacementPromptEvent
+                    {
+                        FanId = fan.Id,
+                        FanName = fan.Name,
+                        MaxRpm = Math.Round(maxRpm, 0),
+                        MaxDeltaDba = ac.MaxDeltaDba
+                    });
+
+                    try
+                    {
+                        await _placementWaitTcs.Task.WaitAsync(ct);
+                    }
+                    finally
+                    {
+                        _waitingPlacementFanId = null;
+                        _placementWaitTcs = null;
+                    }
+
+                    ac.Placement = fan.Placement;
+                    ac.FanName = fan.Name;
+                    ac.Role = fan.Role;
+                    ac.IsLocked = fan.IsLocked;
+                    if (fan.Placement == FanPlacement.Pump) floorCommands[fan.Id] = 100f;
+                }
             }
 
             // P0 Ambient Self-Calibration: if any low-speed point during Stage 1 was significantly quieter than initial ambient,

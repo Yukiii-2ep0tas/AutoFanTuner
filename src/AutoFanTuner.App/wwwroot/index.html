@@ -99,6 +99,9 @@
               <span class="mk">散热方案</span>
               <strong id="coolingModeLabel">水冷散热</strong>
             </div>
+            <button id="btnLocatePumpTop" class="btn btn-warn hidden">
+              <i data-lucide="droplets"></i><span>定位水泵</span>
+            </button>
             <button id="btnInstallFurMark" class="btn btn-warn hidden">
               <i data-lucide="download"></i><span>安装 FurMark 2</span>
             </button>
@@ -364,13 +367,19 @@
           <div id="calProgressFill" class="prog-fill"></div>
         </div>
 
-        <!-- Clean Left-Right Split Workspace -->
+        <!-- Clean Left-Right Split Workspace (Wider Left Chassis + Square 2-Col Fan Cards) -->
         <div class="cal-workspace-v4">
-          <!-- LEFT COLUMN: Minimal Side-View PC Chassis Map (5 Zones ONLY: Top, Rear, Bottom, Front, Pump — No PSU Shroud!) + Fan Tokens -->
+          <!-- LEFT COLUMN: Pure Side-View PC Chassis Blueprint (No redundant header) + 2-Col Square Fan Cards -->
           <div class="chassis-panel">
-            <div class="chassis-head">
-              <strong><i data-lucide="box"></i>机箱测点视图</strong>
-              <span class="status-pill info" id="sweepActiveTag">待开始</span>
+            <!-- Placement Pause Prompt Banner (shown only when a swept fan has not been dragged into the chassis yet) -->
+            <div id="placementPromptBar" class="placement-prompt-bar hidden">
+              <div class="placement-prompt-text">
+                <i data-lucide="move"></i>
+                <span id="placementPromptMsg">请将刚扫频完成的风扇拖入机箱对应位置</span>
+              </div>
+              <button id="btnRelistenFan" class="btn btn-ghost btn-sm">
+                <i data-lucide="volume-2"></i><span>再吹一下</span>
+              </button>
             </div>
 
             <div class="chassis-stage" id="chassisStage">
@@ -408,14 +417,42 @@
               </div>
             </div>
 
-            <!-- Surrounding Live Spinning Fan Dock (Drag to chassis; GPU & Auto-Pump locked automatically) -->
+            <!-- 2-Column Square Live Spinning Fan Cards (Drag to chassis; GPU & Pump locked automatically) -->
             <div class="chassis-fan-strip" id="chassisFanStrip"></div>
           </div>
 
-          <!-- RIGHT COLUMN: Top = Metric Card Grid | Bottom = 4-Series Line Chart (Temp, RPM, Power, Noise) + Stage Summary -->
+          <!-- RIGHT COLUMN: Top = Stage-Adaptive Metric Cards | Bottom = Multi-Series Line Chart + Stage Summary -->
           <div class="cal-right-v4">
-            <!-- Top: Clean Rounded Metric Card Grid (ZERO slashes or dots) -->
-            <div class="mcard-grid-4">
+            <!-- Stage 3-1 Focused Hero Cards: ONLY 1x2 Active RPM (Spinning Fan + Big RPM) & 1x2 Relative Noise -->
+            <div class="kpi-grid-stage1" id="kpiGridStage1">
+              <div class="mcard mcard-hero mcard-hero-rpm">
+                <div class="rotor-wrap is-lg" id="heroActiveRotorWrap">
+                  <svg class="rotor-svg" id="heroActiveRotorSvg" style="--rpm-dur:0s;--rpm-play:paused" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="2.3" fill="currentColor"/>
+                    <path d="M12 9.7C12 5.8 14.8 3.2 16.7 5.0C18.1 6.3 15.8 9.8 13.8 10.6"/>
+                    <path d="M14.3 12C18.2 12 20.8 14.8 19.0 16.7C17.7 18.1 14.2 15.8 13.4 13.8"/>
+                    <path d="M12 14.3C12 18.2 9.2 20.8 7.3 19.0C5.9 17.7 8.2 14.2 10.2 13.4"/>
+                    <path d="M9.7 12C5.8 12 3.2 9.2 5.0 7.3C6.3 5.9 9.8 8.2 10.6 10.2"/>
+                  </svg>
+                </div>
+                <div class="hero-card-body">
+                  <div class="mcard-label"><i data-lucide="fan"></i><span>活跃转速</span></div>
+                  <div class="mcard-val-hero mono" id="heroActiveRpm">-- <small>RPM</small></div>
+                  <div class="hero-card-sub" id="heroActiveMeta">等待扫频</div>
+                </div>
+              </div>
+
+              <div class="mcard mcard-hero mcard-hero-noise">
+                <div class="mcard-label"><i data-lucide="volume-2"></i><span>相对增噪</span></div>
+                <div class="mcard-val-hero mono" id="heroNoiseVal">+0.0 <small>dBA</small></div>
+                <div class="level-track hero-noise-track">
+                  <div id="heroNoiseFill" class="level-fill"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Stage 3-2 / 3-3 Full Burn-in Metric Card Grid -->
+            <div class="mcard-grid-4 hidden" id="kpiGridBurn">
               <div class="mcard">
                 <div class="mcard-label"><i data-lucide="cpu"></i><span>CPU 温度</span></div>
                 <div class="mcard-val mono" id="kpiCpuTemp">-- <small>°C</small></div>
@@ -604,73 +641,129 @@
       </section>
     </main>
 
-    <!-- First-Launch Skippable Onboarding Guide Modal -->
+    <!-- First-Launch 2-Step Onboarding Guide Modal (Step 1: Cooling Type -> Step 2: Water Pump Locator) -->
     <div id="onboardingModal" class="modal hidden">
       <div class="guide-card">
-        <div class="guide-head">
-          <div class="guide-brand">
-            <div class="brand-mark"><i data-lucide="fan"></i></div>
-            <div>
-              <h2>欢迎使用 AutoFan Tuner</h2>
+        <!-- STEP 1 OF ONBOARDING -->
+        <div id="guideStep1" class="guide-pane">
+          <div class="guide-head">
+            <div class="guide-brand">
+              <div class="brand-mark"><i data-lucide="fan"></i></div>
+              <div>
+                <h2>欢迎使用 AutoFan Tuner</h2>
+              </div>
             </div>
-          </div>
-          <button id="btnSkipGuide" class="btn btn-ghost btn-sm">
-            <span>跳过引导</span>
-          </button>
-        </div>
-
-        <!-- Step A: Cooling Type Selection -->
-        <div class="guide-section">
-          <div class="guide-sec-title">选择当前主机 CPU 散热方式</div>
-          <div class="cooling-choice-grid">
-            <button class="cooling-choice active" data-cooling="water" id="choiceWater">
-              <div class="choice-icon warn"><i data-lucide="droplets"></i></div>
-              <div class="choice-body">
-                <strong>水冷散热</strong>
-                <span>自动识别水泵并锁定恒速</span>
-              </div>
-              <div class="choice-check"><i data-lucide="check-circle-2"></i></div>
-            </button>
-
-            <button class="cooling-choice" data-cooling="air" id="choiceAir">
-              <div class="choice-icon info"><i data-lucide="wind"></i></div>
-              <div class="choice-body">
-                <strong>风冷散热</strong>
-                <span>跳过水泵匹配 仅定位风道</span>
-              </div>
-              <div class="choice-check"><i data-lucide="check-circle-2"></i></div>
+            <button id="btnSkipGuide" class="btn btn-ghost btn-sm">
+              <span>跳过引导</span>
             </button>
           </div>
-        </div>
 
-        <!-- Step B: 4-Step Feature Overview Cards -->
-        <div class="guide-section">
-          <div class="guide-sec-title">四步完成自动调优</div>
-          <div class="guide-steps-grid">
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="cpu"></i><span>01 硬件</span></div>
-              <div class="guide-step-txt">识别风扇并勾选参与测试通道</div>
+          <div class="guide-section">
+            <div class="guide-sec-title">选择当前主机 CPU 散热方式</div>
+            <div class="cooling-choice-grid">
+              <button class="cooling-choice active" data-cooling="water" id="choiceWater">
+                <div class="choice-icon"><i data-lucide="droplets"></i></div>
+                <div class="choice-body">
+                  <strong>水冷散热</strong>
+                  <span>进入下一步先定位并锁定水泵</span>
+                </div>
+                <div class="choice-check"><i data-lucide="check-circle-2"></i></div>
+              </button>
+
+              <button class="cooling-choice" data-cooling="air" id="choiceAir">
+                <div class="choice-icon"><i data-lucide="wind"></i></div>
+                <div class="choice-body">
+                  <strong>风冷散热</strong>
+                  <span>跳过水泵定位 直接进入配置</span>
+                </div>
+                <div class="choice-check"><i data-lucide="check-circle-2"></i></div>
+              </button>
             </div>
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="mic"></i><span>02 收音</span></div>
-              <div class="guide-step-txt">手机扫码或本机麦克风收音</div>
+          </div>
+
+          <div class="guide-section">
+            <div class="guide-sec-title">四步完成自动调优</div>
+            <div class="guide-steps-grid">
+              <div class="mcard">
+                <div class="mcard-label"><i data-lucide="cpu"></i><span>01 硬件</span></div>
+                <div class="guide-step-txt">识别风扇并勾选参与测试通道</div>
+              </div>
+              <div class="mcard">
+                <div class="mcard-label"><i data-lucide="mic"></i><span>02 收音</span></div>
+                <div class="guide-step-txt">手机扫码或本机麦克风收音</div>
+              </div>
+              <div class="mcard">
+                <div class="mcard-label"><i data-lucide="activity"></i><span>03 测算</span></div>
+                <div class="guide-step-txt">分步扫频 烤机性能 延时测绘</div>
+              </div>
+              <div class="mcard">
+                <div class="mcard-label"><i data-lucide="download"></i><span>04 导出</span></div>
+                <div class="guide-step-txt">生成三档 FanControl 曲线配置</div>
+              </div>
             </div>
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="activity"></i><span>03 测算</span></div>
-              <div class="guide-step-txt">分步扫频 烤机性能 延时测绘</div>
-            </div>
-            <div class="mcard">
-              <div class="mcard-label"><i data-lucide="download"></i><span>04 导出</span></div>
-              <div class="guide-step-txt">生成三档 FanControl 曲线配置</div>
-            </div>
+          </div>
+
+          <div class="guide-foot">
+            <button id="btnStartFromGuide" class="btn btn-primary btn-lg">
+              <span id="guideNextLabel">下一步 定位水泵</span>
+              <i data-lucide="arrow-right"></i>
+            </button>
           </div>
         </div>
 
-        <div class="guide-foot">
-          <button id="btnStartFromGuide" class="btn btn-primary btn-lg">
-            <span>确认设置并进入</span>
-            <i data-lucide="arrow-right"></i>
-          </button>
+        <!-- STEP 2 OF ONBOARDING: INTEGRATED WATER PUMP LOCATOR -->
+        <div id="guideStep2" class="guide-pane hidden">
+          <div class="guide-head">
+            <div class="guide-brand">
+              <div class="brand-mark"><i data-lucide="droplets"></i></div>
+              <div>
+                <h2>定位水冷泵通道</h2>
+              </div>
+            </div>
+            <button id="btnGuideBack1" class="btn btn-ghost btn-sm">
+              <i data-lucide="arrow-left"></i><span>返回</span>
+            </button>
+          </div>
+
+          <!-- Admin guard banner inside Step 2 if needed -->
+          <div id="pumpAdminGuard" class="placement-prompt-bar hidden">
+            <div class="placement-prompt-text">
+              <i data-lucide="shield-alert"></i>
+              <span>需要管理员权限才能驱动风扇执行水泵轮测</span>
+            </div>
+            <button id="btnPumpRelaunchAdmin" class="btn btn-primary btn-sm">
+              <span>管理员重启</span>
+            </button>
+          </div>
+
+          <!-- Auto 100% -> 20% Pulse Controls -->
+          <div class="pump-auto-bar">
+            <div class="pump-auto-actions">
+              <button id="btnStartPumpAuto" class="btn btn-primary">
+                <i data-lucide="play"></i><span>开始自动轮测 100% 至 20%</span>
+              </button>
+              <button id="btnStopPumpAuto" class="btn btn-danger hidden">
+                <i data-lucide="square"></i><span>停止轮测</span>
+              </button>
+              <span id="pumpAutoStatusText" class="status-pill info">听声音辨别几乎无风噪变化的水泵</span>
+            </div>
+            <div class="prog-track">
+              <div id="pumpAutoProgFill" class="prog-fill"></div>
+            </div>
+          </div>
+
+          <!-- Motherboard Candidate Channels -->
+          <div id="pumpCandidateList" class="pump-candidate-list"></div>
+
+          <div class="guide-foot guide-foot-split">
+            <button id="btnExternalPump" class="btn btn-ghost btn-sm">
+              <span>水泵直连电源 非主板控速</span>
+            </button>
+            <button id="btnFinishPumpStep" class="btn btn-primary btn-lg hidden">
+              <span>已锁定水泵 进入软件</span>
+              <i data-lucide="arrow-right"></i>
+            </button>
+          </div>
         </div>
       </div>
     </div>

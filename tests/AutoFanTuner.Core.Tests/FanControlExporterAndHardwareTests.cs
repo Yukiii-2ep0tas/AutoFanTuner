@@ -571,4 +571,26 @@ public class FanControlExporterAndHardwareTests
         Assert.True(balanced.TargetLoadPercent < perf.TargetLoadPercent, $"Expected Balanced ({balanced.TargetLoadPercent}) < Performance ({perf.TargetLoadPercent})");
         Assert.True(balanced.TargetLoadPercent <= 72, $"Expected Balanced anchored near knee ~70%, got {balanced.TargetLoadPercent}");
     }
+
+    [Fact]
+    public async Task PumpLocatorGuide_PulsesAllNonGpuFansSafelyAndCompletes()
+    {
+        using var sim = new SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(sim, null, cpu, gpu, fastSimulationTiming: true);
+
+        var events = new List<PumpLocatorProgressEvent>();
+        orch.PumpLocatorProgressUpdated += ev => events.Add(ev);
+
+        await orch.RunPumpLocatorGuideAsync(CancellationToken.None);
+
+        Assert.NotEmpty(events);
+        Assert.True(events[^1].Finished);
+        Assert.Contains(events, e => e.Phase == "100%");
+        Assert.Contains(events, e => e.Phase == "20%");
+        // Must NEVER pulse the GPU fan during motherboard pump locator
+        Assert.DoesNotContain(events, e => e.ActiveFanId != null && e.ActiveFanId.StartsWith("ADLX/"));
+    }
 }

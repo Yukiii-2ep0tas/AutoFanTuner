@@ -44,9 +44,11 @@ public sealed class WebViewBridge : IDisposable
 
     private CalibrationOrchestrator? _activeOrchestrator;
     private CancellationTokenSource? _calCts;
+    private CancellationTokenSource? _pumpCts;
     private CalibrationProfile? _currentProfile;
     private string? _lastBackupPath;
     private bool _pausedFanControlForCalibration;
+    private bool _externalPumpConfirmed;
 
     private Timer? _livePollTimer;
     private int _pollingBusy;
@@ -94,6 +96,10 @@ public sealed class WebViewBridge : IDisposable
                     "relaunchAsAdmin" => HandleRelaunchAsAdmin(),
                     "setFanLocked" => HandleSetFanLocked(payload),
                     "setFanPlacement" => HandleSetFanPlacement(payload),
+                    "startPumpLocator" => await HandleStartPumpLocatorAsync(),
+                    "stopPumpLocator" => HandleStopPumpLocator(),
+                    "pulseFanChannel" => await HandlePulseFanChannelAsync(payload),
+                    "confirmPumpChannel" => HandleConfirmPumpChannel(payload),
                     "selectAudio" => await HandleSelectAudioAsync(payload),
                     "pushMobileAudio" => HandlePushMobileAudio(payload),
                     "preflightAudio" => await HandlePreflightAudioAsync(),
@@ -273,6 +279,10 @@ public sealed class WebViewBridge : IDisposable
             new Dictionary<string, FanPlacement> { [fanId] = placement },
             _log);
 
+        // If Stage 3-1 is paused waiting for this fan's placement, immediately resume sweeping the next fan!
+        if (placement != FanPlacement.Unassigned)
+            _activeOrchestrator?.NotifyFanPlaced(fanId);
+
         if (_currentProfile != null)
             ProfileStorage.SaveCheckpoint(_currentProfile);
 
@@ -285,6 +295,125 @@ public sealed class WebViewBridge : IDisposable
             fans = _backend.GetFans(),
             profile = _currentProfile
         };
+    }
+
+    private async Task<object> HandleStartPumpLocatorAsync()
+    {
+        if (_isCalibrating) throw new InvalidOperationException("当前正在测算中，请先停止测算。");
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        if (!FanControlDiscovery.IsAdministrator())
+            throw new InvalidOperationException("水泵自动轮测需要管理员权限，请先点击「管理员重启」。");
+
+        _pumpCts?.Cancel();
+        _pumpCts?.Dispose();
+        _pumpCts = new CancellationTokenSource();
+        var ct = _pumpCts.Token;
+
+        bool pausedFc = await PauseFanControlIfRunningAsync();
+        _isCalibrating = true;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+                orch.PumpLocatorProgressUpdated += ev => PushEvent("pumpLocatorProgress", ev);
+                var suspected = await orch.RunPumpLocatorGuideAsync(ct);
+                PushEvent("pumpLocatorCompleted", new { cancelled = false, suspectedPumpIds = suspected, fans = _backend.GetFans() });
+            }
+            catch (OperationCanceledException)
+            {
+                PushEvent("pumpLocatorCompleted", new { cancelled = true, suspectedPumpIds = Array.Empty<string>(), fans = _backend.GetFans() });
+            }
+            catch (Exception ex)
+            {
+                _log.Error("PumpLocator", "水泵自动轮测异常", ex);
+                PushEvent("pumpLocatorCompleted", new { cancelled = true, error = ex.Message, fans = _backend.GetFans() });
+            }
+            finally
+            {
+                _isCalibrating = false;
+                if (pausedFc) ResumeFanControlIfPaused();
+            }
+        });
+
+        return new { started = true };
+    }
+
+    private object HandleStopPumpLocator()
+    {
+        try { _pumpCts?.Cancel(); } catch { }
+        return new { stopped = true };
+    }
+
+    private async Task<object> HandlePulseFanChannelAsync(JsonElement payload)
+    {
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        if (!FanControlDiscovery.IsAdministrator())
+            throw new InvalidOperationException("调速试转需要管理员权限，请先点击「管理员重启」。");
+
+        var fanId = payload.GetProperty("fanId").GetString() ?? "";
+        float highPct = payload.TryGetProperty("highPct", out var hEl) ? (float)hEl.GetDouble() : 100f;
+        float lowPct = payload.TryGetProperty("lowPct", out var lEl) ? (float)lEl.GetDouble() : 20f;
+        int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 3500;
+        bool duringStage1Pause = _activeOrchestrator != null;
+
+        bool pausedFc = !duringStage1Pause && await PauseFanControlIfRunningAsync();
+        bool prevCal = _isCalibrating;
+        if (!duringStage1Pause) _isCalibrating = true;
+
+        try
+        {
+            var orch = _activeOrchestrator ?? new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+            await orch.PulseSingleFanAsync(fanId, highPct, lowPct, holdMs, keepLowAfter: duringStage1Pause, CancellationToken.None);
+            return new { ok = true, fanId };
+        }
+        finally
+        {
+            if (!duringStage1Pause)
+            {
+                _isCalibrating = prevCal;
+                if (pausedFc) ResumeFanControlIfPaused();
+            }
+        }
+    }
+
+    private object HandleConfirmPumpChannel(JsonElement payload)
+    {
+        if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
+        try { _pumpCts?.Cancel(); } catch { }
+
+        bool externalPump = payload.TryGetProperty("externalPump", out var extEl) && extEl.GetBoolean();
+        if (externalPump)
+        {
+            _externalPumpConfirmed = true;
+            _log.Info("PumpLocator", "用户确认水泵直连电源或非主板调速，已放行水泵安全门禁");
+            return new { confirmed = true, externalPump = true, fans = _backend.GetFans() };
+        }
+
+        var fanId = payload.GetProperty("fanId").GetString() ?? "";
+        var allFans = _backend.GetFans();
+        var target = allFans.FirstOrDefault(f => f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException("未找到指定的风扇通道。");
+
+        // Release any previously auto-marked pump if user picks a different channel
+        foreach (var prev in allFans.Where(f => f.Role == FanRole.Pump && !f.Id.Equals(fanId, StringComparison.OrdinalIgnoreCase)))
+        {
+            prev.Role = FanRole.CaseOrRadiator;
+            prev.Placement = FanPlacement.Unassigned;
+            prev.IsLocked = false;
+            prev.LockReason = null;
+        }
+
+        CalibrationOrchestrator.ApplyUserPlacements(
+            _backend,
+            _currentProfile,
+            new Dictionary<string, FanPlacement> { [fanId] = FanPlacement.Pump },
+            _log);
+
+        _externalPumpConfirmed = false;
+        _log.Info("PumpLocator", $"用户已确认并锁定水泵通道: [{target.Name}] (100% 恒速保护)");
+        return new { confirmed = true, externalPump = false, fanId, name = target.Name, fans = _backend.GetFans() };
     }
 
     private async Task<object> HandleSelectAudioAsync(JsonElement payload)
@@ -420,6 +549,14 @@ public sealed class WebViewBridge : IDisposable
         var coolingType = payload.TryGetProperty("coolingType", out var ctEl) && !string.IsNullOrWhiteSpace(ctEl.GetString())
             ? ctEl.GetString()!
             : (_currentProfile?.CoolingType ?? "water");
+        bool externalPump = _externalPumpConfirmed || (payload.TryGetProperty("externalPump", out var epEl) && epEl.GetBoolean());
+
+        if (stageIndex == 1 && string.Equals(coolingType, "water", StringComparison.OrdinalIgnoreCase) && !externalPump)
+        {
+            bool hasPump = _backend.GetFans().Any(f => !f.IsHidden && (f.Role == FanRole.Pump || f.Placement == FanPlacement.Pump));
+            if (!hasPump)
+                throw new InvalidOperationException("水冷散热模式必须先定位并锁定水泵通道，避免扫频降速导致 CPU 过热。请点击「定位水泵」完成确认。");
+        }
 
         // Apply any pending user drag-and-drop placements before Stage 2 or 3
         if (payload.TryGetProperty("placements", out var plEl) && plEl.ValueKind == JsonValueKind.Object)
@@ -446,6 +583,7 @@ public sealed class WebViewBridge : IDisposable
 
         _activeOrchestrator = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
         _activeOrchestrator.ProgressUpdated += ev => PushEvent("calibrationProgress", ev);
+        _activeOrchestrator.PlacementPromptRequested += ev => PushEvent("awaitFanPlacement", ev);
 
         _ = Task.Run(async () =>
         {
@@ -785,6 +923,7 @@ public sealed class WebViewBridge : IDisposable
 
     public void RequestEmergencyStop()
     {
+        try { _pumpCts?.Cancel(); } catch { }
         try { _calCts?.Cancel(); } catch { }
         _cpuStress.Stop();
         _gpuStress.Stop();
