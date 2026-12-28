@@ -608,6 +608,7 @@ public sealed class WebViewBridge : IDisposable
 
         _activeOrchestrator = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
         _activeOrchestrator.ProgressUpdated += ev => PushEvent("calibrationProgress", ev);
+        _activeOrchestrator.AttentionRequested += (title, body) => _onNotifyAttention?.Invoke(title, body);
         _activeOrchestrator.PlacementPromptRequested += ev =>
         {
             PushEvent("awaitFanPlacement", ev);

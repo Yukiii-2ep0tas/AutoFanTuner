@@ -3,31 +3,57 @@ using AutoFanTuner.Core.Models;
 namespace AutoFanTuner.Core.Optimization;
 
 /// <summary>
-/// White-box MIMO Acoustic-Thermal-Throughput Joint Optimizer (v4.0).
-/// Given a saved CalibrationProfile and user preferences (Quiet/Balanced/Performance or custom sliders),
-/// solves optimal per-fan curves, Mix/Board bindings, and Hysteresis/ResponseTime in <10ms.
+/// White-box MIMO Acoustic-Thermal-Throughput Joint Optimizer (v5.0 / v1.0.0 Release).
+/// Adapts dynamically across any PC topology (65W cool CPU, ITX hotbox, AMD PBO 95°C water-cooled 500W rig,
+/// close or distant microphone placement) and solves optimal per-fan Graph / Mix / Board curves + Hysteresis in &lt;10ms.
 /// </summary>
 public sealed class AcousticThermalSolver
 {
+    private const double EvalStandardDualWeight = 0.55;
+
     public OptimizationResult Solve(CalibrationProfile profile, OptimizationPreferences prefs)
     {
         double noiseTol = Math.Clamp(prefs.NoiseTolerance, 0.0, 1.0);
         double perfTol = Math.Clamp(prefs.TempThrottleTolerance, 0.0, 1.0);
         double ambShift = Math.Clamp(prefs.AmbientTempOffsetC, -15.0, 20.0);
 
-        // Target acoustic budget (relative dBA above ambient) and target full-load temperatures
-        double maxTotalDeltaDba = 2.8 + noiseTol * 16.5; // Quiet ~5.8 dBA, Balanced ~10.7 dBA, Performance ~16.8 dBA
-        double targetCpuLoadTemp = 87.5 - perfTol * 15.5; // Quiet ~84°C, Balanced ~78°C, Performance ~73°C
-        double targetGpuLoadTemp = 82.0 - perfTol * 16.0; // Quiet ~78°C, Balanced ~72°C, Performance ~67°C
-
         var unlocked = profile.FanAcoustics.Where(f => !f.IsLocked).ToList();
         var sensMap = profile.FanSensitivities.ToDictionary(s => s.FanId, StringComparer.OrdinalIgnoreCase);
 
+        // Adaptive acoustic budget normalized to this PC's measured acoustic dynamic range (with guardrails)
+        double maxTotalDeltaDba = ComputeAdaptiveAcousticBudget(profile, unlocked, noiseTol);
+
+        // Adaptive CPU / GPU / Hotspot targets anchored to measured 45% baselines & PBO wall-pin detection
+        bool cpuPinnedAtWall = IsCpuPinnedAtThermalWall(profile);
+        double targetCpuLoadTemp = ComputeAdaptiveCpuTargetTemp(profile, perfTol, cpuPinnedAtWall);
+        var (targetGpuLoadTemp, targetGpuHotspot) = ComputeAdaptiveGpuTargetTemps(profile, perfTol);
+
+        // Preset-dependent dual-load design weight (Quiet favors daily single-load quietness; Performance protects 500W dual-load)
+        double designDualWeight = prefs.Preset switch
+        {
+            PresetMode.Quiet => 0.30,
+            PresetMode.Balanced => 0.55,
+            PresetMode.Performance => 0.85,
+            _ => 0.25 + perfTol * 0.65
+        };
+
+        // Exported curve panic anchors (respects PBO 95°C ceiling and cool-core GPUs like 54°C RX 9070 XT)
+        double cpuPanicTemp = cpuPinnedAtWall
+            ? Math.Clamp(Math.Max(95.0, profile.BaseCpuLoadBaselineC + 2.5), 95.0, 98.0)
+            : Math.Clamp(Math.Max(targetCpuLoadTemp + 10.0, 88.0), 86.0, 93.0);
+        double cpuCurveLoadTemp = Math.Min(targetCpuLoadTemp, cpuPanicTemp - 3.5);
+
+        double gpuPanicTemp = Math.Clamp(Math.Max(targetGpuLoadTemp + 14.0, 76.0), 72.0, 88.0);
+        double gpuCurveLoadTemp = Math.Min(targetGpuLoadTemp, gpuPanicTemp - 4.0);
+
         // 1. Solve optimal full-load fan speed vector using marginal cooling-per-dB greedy coordinate ascent
-        var loadSpeeds = OptimizeLoadVector(profile, unlocked, sensMap, prefs, noiseTol, maxTotalDeltaDba, targetCpuLoadTemp, targetGpuLoadTemp, perfTol);
+        var loadSpeeds = OptimizeLoadVector(
+            profile, unlocked, sensMap, prefs, noiseTol, maxTotalDeltaDba,
+            targetCpuLoadTemp, targetGpuLoadTemp, targetGpuHotspot, perfTol, designDualWeight);
 
         // 2. Solve quiet idle speeds with global anti-stall floor (never drop to 0 RPM)
         var idleSpeeds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        double idleQuietCap = Math.Clamp(maxTotalDeltaDba * 0.22, 1.4, 3.2);
         foreach (var fan in unlocked)
         {
             double minSpinFloor = ComputeNonZeroFloorPercent(fan);
@@ -35,7 +61,7 @@ public sealed class AcousticThermalSolver
                 ? minSpinFloor
                 : Math.Max(minSpinFloor, fan.Role == FanRole.GpuFan ? 25.0 : 15.0);
 
-            while (idlePct > minSpinFloor && fan.InterpolateDeltaDba(idlePct) > 1.5 + noiseTol * 1.5)
+            while (idlePct > minSpinFloor && fan.InterpolateDeltaDba(idlePct) > idleQuietCap)
             {
                 idlePct = Math.Max(minSpinFloor, idlePct - 5.0);
             }
@@ -93,7 +119,7 @@ public sealed class AcousticThermalSolver
 
             string safeFanName = SanitizeCurveName(fan.FanName);
 
-            // Req #10: Motherboard / VRM / Case heat-zone controlled fan
+            // Motherboard / VRM / Case heat-zone controlled fan
             if (dom == DominantHeatSource.Board && !string.IsNullOrEmpty(sens?.BestBoardSensorFanControlId))
             {
                 double boardAnchor = ComputeBalancedLoudnessTarget(fan, prefs, noiseTol, idlePct);
@@ -137,7 +163,7 @@ public sealed class AcousticThermalSolver
                 continue;
             }
 
-            // Req #11: Never output a dumb 25% flat curve for low-impact fans — anchor to Balanced comfort loudness!
+            // Low-impact chassis airflow fan: anchor to adaptive comfort loudness (never a flat 25% line)
             if (dom == DominantHeatSource.LowImpact)
             {
                 double fallbackLoadPct = ComputeBalancedLoudnessTarget(fan, prefs, noiseTol, idlePct);
@@ -156,8 +182,8 @@ public sealed class AcousticThermalSolver
                         profile.PrimaryCpuTempFanControlId,
                         profile.PrimaryCpuTempSensorName,
                         profile.BaseCpuIdleC + ambShift,
-                        targetCpuLoadTemp,
-                        92.0,
+                        cpuCurveLoadTemp,
+                        cpuPanicTemp,
                         idlePct, fallbackLoadPct, fallbackPanicPct,
                         fan, cpuRespUp, cpuRespDown, cpuHyst);
 
@@ -166,8 +192,8 @@ public sealed class AcousticThermalSolver
                         profile.PrimaryGpuTempFanControlId,
                         profile.PrimaryGpuTempSensorName,
                         profile.BaseGpuIdleC + ambShift,
-                        targetGpuLoadTemp,
-                        87.0,
+                        gpuCurveLoadTemp,
+                        gpuPanicTemp,
                         idlePct, fallbackLoadPct, fallbackPanicPct,
                         fan, gpuRespUp, gpuRespDown, gpuHyst);
 
@@ -188,7 +214,7 @@ public sealed class AcousticThermalSolver
                         StopPercent = fan.StopPercent,
                         AvoidBands = new List<ResonanceBand>(),
                         CalibrationPairs = calPairs,
-                        Explanation = $"实测热降幅度偏小，已按均衡舒适响度锚定满载转速 {fallbackLoadPct:F0}%，生成 CPU 与 GPU 混合渐进曲线维持风道换气，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {cpuHyst:F1}°C，延时 {cpuRespUp}s。"
+                        Explanation = $"实测热降幅度偏小，已按自适应舒适响度锚定满载转速 {fallbackLoadPct:F0}%，生成 CPU 与 GPU 混合渐进曲线维持风道换气，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {cpuHyst:F1}°C，延时 {cpuRespUp}s。"
                     });
                 }
                 else
@@ -197,8 +223,8 @@ public sealed class AcousticThermalSolver
                     string tId = useGpu ? profile.PrimaryGpuTempFanControlId : profile.PrimaryCpuTempFanControlId;
                     string tName = useGpu ? profile.PrimaryGpuTempSensorName : profile.PrimaryCpuTempSensorName;
                     double iT = (useGpu ? profile.BaseGpuIdleC : profile.BaseCpuIdleC) + ambShift;
-                    double lT = useGpu ? targetGpuLoadTemp : targetCpuLoadTemp;
-                    double pT = useGpu ? 88.0 : 92.0;
+                    double lT = useGpu ? gpuCurveLoadTemp : cpuCurveLoadTemp;
+                    double pT = useGpu ? gpuPanicTemp : cpuPanicTemp;
                     int rUp = useGpu ? gpuRespUp : cpuRespUp;
                     int rDn = useGpu ? gpuRespDown : cpuRespDown;
                     double hy = useGpu ? gpuHyst : cpuHyst;
@@ -225,9 +251,74 @@ public sealed class AcousticThermalSolver
                         StopPercent = fan.StopPercent,
                         AvoidBands = new List<ResonanceBand>(),
                         CalibrationPairs = calPairs,
-                        Explanation = $"实测热降幅度偏小，已按均衡舒适响度锚定满载转速 {fallbackLoadPct:F0}%，绑定 {tName} 生成平滑渐进曲线，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {hy:F1}°C，延时 {rUp}s。"
+                        Explanation = $"实测热降幅度偏小，已按自适应舒适响度锚定满载转速 {fallbackLoadPct:F0}%，绑定 {tName} 生成平滑渐进曲线，待机 {idlePct:F0}% 至 满载 {fallbackLoadPct:F0}%，滞回 {hy:F1}°C，延时 {rUp}s。"
                     });
                 }
+                continue;
+            }
+
+            // Dual-Load Radiator Mix Upgrade: when GPU exhaust significantly reduces CPU thermal headroom/power
+            // (e.g. AMD PBO holding 94°C while losing 15-17W during 340W GPU load), upgrade the CPU radiator fan
+            // to Mix(CPU, GPU) so GPU full-load heat proactively ramps top-exhaust airflow to protect coolant & CPU power!
+            bool upgradeRadiatorToDualMix =
+                dom == DominantHeatSource.Cpu &&
+                fan.Role != FanRole.GpuFan &&
+                profile.DualLoadCpuPenaltyC >= 3.5 &&
+                !string.IsNullOrEmpty(profile.PrimaryCpuTempFanControlId) &&
+                !string.IsNullOrEmpty(profile.PrimaryGpuTempFanControlId);
+
+            if (upgradeRadiatorToDualMix)
+            {
+                double penaltyExtra = Math.Clamp((profile.DualLoadCpuPenaltyC - 3.0) * (0.9 + perfTol * 0.9), 3.0, 10.0);
+                double gpuAuxMaxCap = prefs.Preset == PresetMode.Quiet ? 78.0 : 94.0;
+                double gpuAuxLoadPct = Math.Round(Math.Clamp(loadPct + penaltyExtra, loadPct, gpuAuxMaxCap), 1);
+                double gpuAuxPanicPct = Math.Min(100, Math.Max(gpuAuxLoadPct + 12, panicPct));
+
+                var cpuSub = BuildSmoothGraphCurve(
+                    $"AutoFan_{presetTag}_{safeFanName}_CPU",
+                    profile.PrimaryCpuTempFanControlId,
+                    profile.PrimaryCpuTempSensorName,
+                    profile.BaseCpuIdleC + ambShift,
+                    cpuCurveLoadTemp,
+                    cpuPanicTemp,
+                    idlePct, loadPct, panicPct,
+                    fan, cpuRespUp, cpuRespDown, cpuHyst);
+
+                // Start GPU-assisted ramp only once GPU gets genuinely warm so desktop GPU spikes never rev the radiator
+                double gpuAuxIdleT = Math.Max(profile.BaseGpuIdleC + 7.0, 42.0) + ambShift;
+                double gpuAuxLoadT = Math.Max(gpuAuxIdleT + 10.0, Math.Min(profile.BaseGpuLoadBaselineC + 2.0 + ambShift, gpuPanicTemp - 4.0));
+                int gpuAuxRespUp = Math.Clamp(gpuRespUp + 1, 2, 7);
+                int gpuAuxRespDown = Math.Clamp(gpuAuxRespUp + 2, 3, 9);
+
+                var gpuSub = BuildSmoothGraphCurve(
+                    $"AutoFan_{presetTag}_{safeFanName}_GPU",
+                    profile.PrimaryGpuTempFanControlId,
+                    profile.PrimaryGpuTempSensorName,
+                    gpuAuxIdleT,
+                    gpuAuxLoadT,
+                    gpuPanicTemp,
+                    idlePct, gpuAuxLoadPct, gpuAuxPanicPct,
+                    fan, gpuAuxRespUp, gpuAuxRespDown, Math.Max(gpuHyst, 2.0));
+
+                plans.Add(new FanOptimizationPlan
+                {
+                    FanId = fan.FanId,
+                    FanControlId = fan.FanControlId,
+                    FanName = fan.FanName,
+                    Role = fan.Role,
+                    ForceApply = fan.ForceApply,
+                    CurveType = ExportedCurveType.Mix,
+                    PrimaryCurveName = $"AutoFan_{presetTag}_{safeFanName}_Mix",
+                    Curves = new List<FittedCurveSpec> { cpuSub, gpuSub },
+                    MixFunction = 0, // Max
+                    TargetIdlePercent = idlePct,
+                    TargetLoadPercent = gpuAuxLoadPct,
+                    StartPercent = fan.StartPercent,
+                    StopPercent = fan.StopPercent,
+                    AvoidBands = new List<ResonanceBand>(),
+                    CalibrationPairs = calPairs,
+                    Explanation = $"实测双烤时显卡排热带来 +{profile.DualLoadCpuPenaltyC:F1}°C CPU 等效积热，已自动升级为 CPU 与 GPU 混合 Max 曲线：单载紧跟 CPU 控温至 {loadPct:F0}%，双烤显卡高热时联动拉升至 {gpuAuxLoadPct:F0}% 抽走热风保住 CPU 功耗；待机 {idlePct:F0}%，滞回 {cpuHyst:F1}°C，延时 {cpuRespUp}s。"
+                });
                 continue;
             }
 
@@ -240,8 +331,8 @@ public sealed class AcousticThermalSolver
                     profile.PrimaryCpuTempFanControlId,
                     profile.PrimaryCpuTempSensorName,
                     profile.BaseCpuIdleC + ambShift,
-                    targetCpuLoadTemp,
-                    92.0,
+                    cpuCurveLoadTemp,
+                    cpuPanicTemp,
                     idlePct, loadPct, panicPct,
                     fan, cpuRespUp, cpuRespDown, cpuHyst);
 
@@ -250,8 +341,8 @@ public sealed class AcousticThermalSolver
                     profile.PrimaryGpuTempFanControlId,
                     profile.PrimaryGpuTempSensorName,
                     profile.BaseGpuIdleC + ambShift,
-                    targetGpuLoadTemp,
-                    87.0,
+                    gpuCurveLoadTemp,
+                    gpuPanicTemp,
                     idlePct, loadPct, panicPct,
                     fan, gpuRespUp, gpuRespDown, gpuHyst);
 
@@ -281,8 +372,8 @@ public sealed class AcousticThermalSolver
                 string tempId = isGpu ? profile.PrimaryGpuTempFanControlId : profile.PrimaryCpuTempFanControlId;
                 string tempName = isGpu ? profile.PrimaryGpuTempSensorName : profile.PrimaryCpuTempSensorName;
                 double idleT = (isGpu ? profile.BaseGpuIdleC : profile.BaseCpuIdleC) + ambShift;
-                double loadT = isGpu ? targetGpuLoadTemp : targetCpuLoadTemp;
-                double panicT = isGpu ? 88.0 : 92.0;
+                double loadT = isGpu ? gpuCurveLoadTemp : cpuCurveLoadTemp;
+                double panicT = isGpu ? gpuPanicTemp : cpuPanicTemp;
                 int rUp = isGpu ? gpuRespUp : cpuRespUp;
                 int rDn = isGpu ? gpuRespDown : cpuRespDown;
                 double hyst = isGpu ? gpuHyst : cpuHyst;
@@ -315,8 +406,8 @@ public sealed class AcousticThermalSolver
             }
         }
 
-        // 4. Compute holistic predicted metrics at full load
-        var (estCpuT, estGpuT, estDba, estCpuRet, estGpuRet) = PredictSystemOutcome(profile, loadSpeeds, ambShift);
+        // 4. Compute holistic predicted metrics under a unified standard full-load yardstick for clean preset comparison
+        var (estCpuT, estGpuT, estDba, estCpuRet, estGpuRet) = PredictSystemOutcome(profile, loadSpeeds, ambShift, EvalStandardDualWeight);
 
         string summary = prefs.Preset switch
         {
@@ -337,6 +428,65 @@ public sealed class AcousticThermalSolver
             SummaryText = summary,
             FanPlans = plans
         };
+    }
+
+    /// <summary>
+    /// Computes adaptive full-system noise budget from measured acoustic dynamic range (all unlocked fans at 90%),
+    /// guarded by physical comfort floors/ceilings so close mics, far mics, and ultra-quiet fans all behave sensibly.
+    /// </summary>
+    public static double ComputeAdaptiveAcousticBudget(
+        CalibrationProfile profile,
+        IReadOnlyList<FanAcousticProfile> unlocked,
+        double noiseTol)
+    {
+        var at90 = unlocked.ToDictionary(f => f.FanId, _ => 90.0, StringComparer.OrdinalIgnoreCase);
+        double rawSystemMax = PredictTotalDeltaDba(profile, at90);
+        double systemMaxDba = rawSystemMax >= 3.0
+            ? Math.Clamp(rawSystemMax, 8.0, 28.0)
+            : 18.0;
+
+        double fraction = 0.14 + noiseTol * 0.74; // Quiet ~27%, Balanced ~50%, Performance ~77%
+        double minGuard = 3.5 + noiseTol * 3.5;   // Quiet >= 4.1, Balanced >= 5.2, Perf >= 6.5
+        double maxGuard = 9.0 + noiseTol * 16.0;  // Quiet <= 11.9, Balanced <= 16.7, Perf <= 22.6
+        return Math.Round(Math.Clamp(systemMaxDba * fraction, minGuard, maxGuard), 2);
+    }
+
+    private static bool IsCpuPinnedAtThermalWall(CalibrationProfile profile)
+    {
+        return profile.BaseCpuLoadBaselineC >= 89.0 ||
+               profile.ThermalSteps.Any(s => s.ActiveLoad == "CPU" && s.CpuThrottled && s.EquilibriumCpuTempC >= 88.0);
+    }
+
+    public static double ComputeAdaptiveCpuTargetTemp(CalibrationProfile profile, double perfTol, bool cpuPinnedAtWall)
+    {
+        if (cpuPinnedAtWall)
+        {
+            // Anchor target inside a fair competitive band just below the PBO/TjMax wall so CPU doesn't starve GPU budget
+            return Math.Round(Math.Clamp(profile.BaseCpuLoadBaselineC - (1.0 + perfTol * 4.5), 76.0, 92.0), 1);
+        }
+
+        // Unpinned CPU: anchor around real measured 45% load baseline so 65W cool CPUs & hot ITX CPUs both separate cleanly
+        double shift = 7.5 - perfTol * 15.0; // Quiet +4.2°C, Balanced -1.5°C, Performance -6.6°C
+        double safetyCap = 87.5 - perfTol * 10.0;
+        double floor = Math.Min(safetyCap - 2.0, profile.BaseCpuIdleC + 10.0);
+        return Math.Round(Math.Clamp(profile.BaseCpuLoadBaselineC + shift, floor, safetyCap), 1);
+    }
+
+    public static (double CoreTargetC, double HotspotTargetC) ComputeAdaptiveGpuTargetTemps(CalibrationProfile profile, double perfTol)
+    {
+        double coreShift = 6.5 - perfTol * 13.5; // Quiet +3.5°C, Balanced -1.6°C, Performance -6.2°C
+        double coreCap = 82.0 - perfTol * 12.0;  // Quiet <= 79.4, Balanced <= 74.8, Perf <= 70.7
+        double coreFloor = Math.Min(coreCap - 2.0, profile.BaseGpuIdleC + 10.0);
+        double targetCore = Math.Clamp(profile.BaseGpuLoadBaselineC + coreShift, coreFloor, coreCap);
+
+        double baseHot = profile.BaseGpuLoadHotspotC > profile.BaseGpuLoadBaselineC
+            ? profile.BaseGpuLoadHotspotC
+            : profile.BaseGpuLoadBaselineC + 18.0;
+        double hotShift = 7.5 - perfTol * 15.0;
+        double hotCap = 94.0 - perfTol * 13.0;
+        double targetHot = Math.Clamp(baseHot + hotShift, targetCore + 10.0, hotCap);
+
+        return (Math.Round(targetCore, 1), Math.Round(targetHot, 1));
     }
 
     /// <summary>
@@ -376,8 +526,8 @@ public sealed class AcousticThermalSolver
     }
 
     /// <summary>
-    /// Finds a comfortable Balanced-preset loudness anchor PWM% (where fan adds ~4.0 dBA above ambient)
-    /// and scales it smoothly for Quiet / Balanced / Performance / Custom presets.
+    /// Finds a comfortable Balanced-preset loudness anchor PWM% adapted to this fan's measured dynamic range
+    /// (~22% of MaxDeltaDba, clamped to [2.5, 7.5] dBA) and scales smoothly for Quiet / Balanced / Performance.
     /// </summary>
     private static double ComputeBalancedLoudnessTarget(
         FanAcousticProfile fan,
@@ -386,18 +536,19 @@ public sealed class AcousticThermalSolver
         double idlePct)
     {
         double balancedAnchor = 55.0;
-        if (fan.Points.Count >= 3 && fan.Points.Max(p => p.RelativeDba) >= 1.5)
+        double fanMaxDba = Math.Max(fan.MaxDeltaDba, fan.Points.Count > 0 ? fan.Points.Max(p => p.RelativeDba) : 0);
+        if (fan.Points.Count >= 3 && fanMaxDba >= 1.5)
         {
-            double targetDelta = 4.0;
-            double bestPct = 45.0;
-            for (double p = 35.0; p <= 82.0; p += 2.0)
+            double targetDelta = Math.Clamp(fanMaxDba * 0.22, 2.5, 7.5);
+            double bestPct = 42.0;
+            for (double p = 32.0; p <= 82.0; p += 2.0)
             {
                 if (fan.InterpolateDeltaDba(p) <= targetDelta)
                     bestPct = p;
                 else
                     break;
             }
-            balancedAnchor = Math.Clamp(bestPct, 45.0, 78.0);
+            balancedAnchor = Math.Clamp(bestPct, 42.0, 78.0);
         }
 
         double scale = prefs.Preset switch
@@ -408,13 +559,13 @@ public sealed class AcousticThermalSolver
             _ => 0.70 + noiseTol * 0.56
         };
 
-        double minLoad = Math.Max(idlePct + 14.0, 36.0);
+        double minLoad = Math.Max(idlePct + 14.0, 34.0);
         return Math.Round(Math.Clamp(balancedAnchor * scale, minLoad, 90.0), 1);
     }
 
     /// <summary>
     /// Greedy marginal cooling-per-dB optimizer over incoherent acoustic power sum:
-    /// incorporates CPU radiator inflection knee, GPU Hotspot + clock-retention ceiling, and 500W dual-load airflow score.
+    /// incorporates CPU radiator inflection knee, GPU core + Hotspot ceilings, and power-normalized dual-load penalty.
     /// </summary>
     private static Dictionary<string, double> OptimizeLoadVector(
         CalibrationProfile profile,
@@ -425,9 +576,10 @@ public sealed class AcousticThermalSolver
         double maxTotalDeltaDba,
         double targetCpuTemp,
         double targetGpuTemp,
-        double perfTol)
+        double targetGpuHotspot,
+        double perfTol,
+        double designDualWeight)
     {
-        double targetGpuHotspot = 92.5 - perfTol * 12.5; // Quiet ~90°C, Balanced ~85°C, Performance ~81°C
         var speeds = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var kneeCaps = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
 
@@ -463,7 +615,7 @@ public sealed class AcousticThermalSolver
         const double step = 2.5;
         for (int iter = 0; iter < 140; iter++)
         {
-            var (curCpu, curGpu, curGpuHot, curDba, _, _) = PredictSystemOutcomeWithHotspot(profile, speeds, 0);
+            var (curCpu, curGpu, curGpuHot, curDba, _, _) = PredictSystemOutcomeWithHotspot(profile, speeds, 0, designDualWeight);
             double cpuDeficit = Math.Max(0, curCpu - targetCpuTemp);
             double gpuDeficit = Math.Max(
                 Math.Max(0, curGpu - targetGpuTemp),
@@ -488,10 +640,10 @@ public sealed class AcousticThermalSolver
                 double boardGain = Math.Max(0, s?.BoardCoolingDegPer10Pct ?? 0) * (step / 10.0);
                 double dualGain = Math.Max(0, s?.DualLoadCoolingScore ?? 0) * (step / 10.0);
 
-                double weightedCooling = cpuGain * (cpuDeficit > 0 ? 1.0 + cpuDeficit * 0.25 : 0.08)
-                                       + gpuGain * (gpuDeficit > 0 ? 1.0 + gpuDeficit * 0.25 : 0.05)
+                double weightedCooling = cpuGain * (cpuDeficit > 0 ? 1.0 + Math.Min(cpuDeficit, 14.0) * 0.25 : 0.08)
+                                       + gpuGain * (gpuDeficit > 0 ? 1.0 + Math.Min(gpuDeficit, 14.0) * 0.25 : 0.05)
                                        + boardGain * 0.48
-                                       + dualGain * 0.35;
+                                       + dualGain * (0.25 + designDualWeight * 0.35);
                 if (weightedCooling <= 0.01) continue;
 
                 double trialU = curU + step;
@@ -535,14 +687,14 @@ public sealed class AcousticThermalSolver
     }
 
     private static (double CpuT, double GpuT, double TotalDeltaDba, double CpuRetentionPct, double GpuRetentionPct)
-        PredictSystemOutcome(CalibrationProfile profile, IReadOnlyDictionary<string, double> speeds, double ambShift)
+        PredictSystemOutcome(CalibrationProfile profile, IReadOnlyDictionary<string, double> speeds, double ambShift, double dualWeight)
     {
-        var (cpuT, gpuT, _, dba, cpuRet, gpuRet) = PredictSystemOutcomeWithHotspot(profile, speeds, ambShift);
+        var (cpuT, gpuT, _, dba, cpuRet, gpuRet) = PredictSystemOutcomeWithHotspot(profile, speeds, ambShift, dualWeight);
         return (cpuT, gpuT, dba, cpuRet, gpuRet);
     }
 
     private static (double CpuT, double GpuT, double GpuHotT, double TotalDeltaDba, double CpuRetentionPct, double GpuRetentionPct)
-        PredictSystemOutcomeWithHotspot(CalibrationProfile profile, IReadOnlyDictionary<string, double> speeds, double ambShift)
+        PredictSystemOutcomeWithHotspot(CalibrationProfile profile, IReadOnlyDictionary<string, double> speeds, double ambShift, double dualWeight)
     {
         var sensMap = profile.FanSensitivities.ToDictionary(s => s.FanId, StringComparer.OrdinalIgnoreCase);
 
@@ -556,10 +708,10 @@ public sealed class AcousticThermalSolver
             gpuDelta -= s.GpuCoolingDegPer10Pct * diff10;
         }
 
-        double estCpu = Math.Clamp(profile.BaseCpuLoadBaselineC + cpuDelta + profile.DualLoadCpuPenaltyC * 0.45 + ambShift, 38, 96);
-        double estGpu = Math.Clamp(profile.BaseGpuLoadBaselineC + gpuDelta + profile.DualLoadGpuPenaltyC * 0.45 + ambShift, 35, 92);
+        double estCpu = Math.Clamp(profile.BaseCpuLoadBaselineC + cpuDelta + profile.DualLoadCpuPenaltyC * dualWeight + ambShift, 38, 98);
+        double estGpu = Math.Clamp(profile.BaseGpuLoadBaselineC + gpuDelta + profile.DualLoadGpuPenaltyC * dualWeight + ambShift, 35, 92);
         double baseHot = profile.BaseGpuLoadHotspotC > profile.BaseGpuLoadBaselineC ? profile.BaseGpuLoadHotspotC : profile.BaseGpuLoadBaselineC + 18.0;
-        double estGpuHot = Math.Clamp(baseHot + gpuDelta * 1.15 + profile.DualLoadGpuPenaltyC * 0.55 + ambShift, estGpu + 6.0, 108);
+        double estGpuHot = Math.Clamp(baseHot + gpuDelta * 1.15 + profile.DualLoadGpuPenaltyC * Math.Min(1.0, dualWeight + 0.10) + ambShift, estGpu + 6.0, 108);
         double estDba = PredictTotalDeltaDba(profile, speeds);
 
         double cpuRet = EstimateClockRetention(profile.CpuThrottleCurve, estCpu, throttleStartC: 76.0, slopePctPerDeg: 0.55);
@@ -613,9 +765,9 @@ public sealed class AcousticThermalSolver
         int respDown,
         double hyst)
     {
-        double t0 = Math.Clamp(idleTemp - 3.0, 20.0, 55.0);
-        double t3 = Math.Max(t0 + 9.0, Math.Clamp(loadTemp, 35.0, 92.0));
-        double t4 = Math.Max(t3 + 4.0, Math.Clamp(panicTemp, 45.0, 98.0));
+        double t0 = Math.Clamp(idleTemp - 3.0, 20.0, 58.0);
+        double t3 = Math.Max(t0 + 9.0, Math.Clamp(loadTemp, 35.0, 94.0));
+        double t4 = Math.Max(t3 + 3.5, Math.Clamp(panicTemp, 45.0, 98.0));
         double span = t3 - t0;
         double t1 = Math.Round(t0 + span * 0.30, 1);
         double t2 = Math.Round(t0 + span * 0.65, 1);

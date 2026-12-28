@@ -56,7 +56,71 @@
   </div>
   <script>
     let running = false;
+    let audioCtx = null;
+    let wakeLock = null;
+    let postInFlight = false;
+    let consecutiveFail = 0;
+
     const statusEl = document.getElementById("status");
+
+    async function acquireWakeLock() {
+      try {
+        if ("wakeLock" in navigator && !wakeLock) {
+          wakeLock = await navigator.wakeLock.request("screen");
+          wakeLock.addEventListener("release", () => { wakeLock = null; });
+        }
+      } catch { }
+    }
+
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState === "visible" && running) {
+        await acquireWakeLock();
+        try {
+          if (audioCtx && audioCtx.state === "suspended") await audioCtx.resume();
+        } catch { }
+      }
+    });
+
+    function buildIecAWeightingChain(ctx) {
+      // W3C Web Audio BiquadFilterNode uses Q in dB for highpass/lowpass: Q_dB = 20 * log10(Q_linear)
+      const qDoublePoleDb = 20 * Math.log10(0.5);       // -6.0206 dB (linear Q = 0.5)
+      const qPairedPoleDb = 20 * Math.log10(0.3333333); // -9.5424 dB (linear Q = 0.33333)
+
+      const hp1 = ctx.createBiquadFilter();
+      hp1.type = "highpass";
+      hp1.frequency.value = 20.598997;
+      hp1.Q.value = qDoublePoleDb;
+
+      const hp23 = ctx.createBiquadFilter();
+      hp23.type = "highpass";
+      hp23.frequency.value = 281.838;
+      hp23.Q.value = qPairedPoleDb;
+
+      const lp4 = ctx.createBiquadFilter();
+      lp4.type = "lowpass";
+      lp4.frequency.value = 12194.217;
+      lp4.Q.value = qDoublePoleDb;
+
+      // Exact 0.0 dB gain normalization at 1000 Hz for the actual device sampleRate
+      const normGain = ctx.createGain();
+      let g1k = 0.7943; // fallback ~ -2.0 dB
+      try {
+        const f1k = new Float32Array([1000]);
+        const m1 = new Float32Array(1), m2 = new Float32Array(1), m3 = new Float32Array(1), ph = new Float32Array(1);
+        hp1.getFrequencyResponse(f1k, m1, ph);
+        hp23.getFrequencyResponse(f1k, m2, ph);
+        lp4.getFrequencyResponse(f1k, m3, ph);
+        const prod = m1[0] * m2[0] * m3[0];
+        if (Number.isFinite(prod) && prod > 1e-4) g1k = prod;
+      } catch { }
+      normGain.gain.value = 1.0 / g1k;
+
+      hp1.connect(hp23);
+      hp23.connect(lp4);
+      lp4.connect(normGain);
+      return { input: hp1, output: normGain };
+    }
+
     document.getElementById("btnStart").addEventListener("click", async () => {
       if (running) return;
       try {
@@ -64,49 +128,125 @@
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
           video: false
         });
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const src = ctx.createMediaStreamSource(stream);
 
-        const hp1 = ctx.createBiquadFilter(); hp1.type = "highpass"; hp1.frequency.value = 20.6; hp1.Q.value = 0.5;
-        const hp23 = ctx.createBiquadFilter(); hp23.type = "highpass"; hp23.frequency.value = 281.84; hp23.Q.value = 0.3333;
-        const lp4 = ctx.createBiquadFilter(); lp4.type = "lowpass"; lp4.frequency.value = 12194.2; lp4.Q.value = 0.5;
-        const analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
+        await acquireWakeLock();
 
-        src.connect(hp1); hp1.connect(hp23); hp23.connect(lp4); lp4.connect(analyser);
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") await audioCtx.resume();
 
-        const timeBuf = new Float32Array(analyser.fftSize);
-        const freqBuf = new Float32Array(analyser.frequencyBinCount);
+        const src = audioCtx.createMediaStreamSource(stream);
+        const aChain = buildIecAWeightingChain(audioCtx);
+
+        const rawAnalyser = audioCtx.createAnalyser();
+        rawAnalyser.fftSize = 4096;
+        const aAnalyser = audioCtx.createAnalyser();
+        aAnalyser.fftSize = 4096;
+        aAnalyser.smoothingTimeConstant = 0.25;
+
+        src.connect(rawAnalyser);
+        src.connect(aChain.input);
+        aChain.output.connect(aAnalyser);
+
+        const aTimeBuf = new Float32Array(aAnalyser.fftSize);
+        const rawTimeBuf = new Float32Array(rawAnalyser.fftSize);
+        const freqBuf = new Float32Array(aAnalyser.frequencyBinCount);
+
         running = true;
         document.getElementById("btnStart").disabled = true;
         statusEl.textContent = "收音中";
         statusEl.className = "pill ok";
 
-        setInterval(async () => {
-          analyser.getFloatTimeDomainData(timeBuf);
-          let sumSq = 0;
-          for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i];
-          const rms = Math.sqrt(sumSq / timeBuf.length);
-          const dbfsA = Math.max(-90, 20 * Math.log10(Math.max(rms, 1e-6)));
+        // Continuous energy integration (Leq): accumulate 4096-sample (~85ms) frames every 42ms (~100% coverage)
+        let accASq = 0;
+        let accRawSq = 0;
+        let accFrames = 0;
 
-          analyser.getFloatFrequencyData(freqBuf);
-          const binHz = ctx.sampleRate / analyser.fftSize;
-          let peakBin = 4, peakVal = -140;
-          for (let i = Math.ceil(150 / binHz); i < Math.min(freqBuf.length, Math.floor(6000 / binHz)); i++) {
-            if (freqBuf[i] > peakVal) { peakVal = freqBuf[i]; peakBin = i; }
+        setInterval(() => {
+          if (audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => { });
+            return;
           }
-          const peakHz = peakBin * binHz;
+          aAnalyser.getFloatTimeDomainData(aTimeBuf);
+          rawAnalyser.getFloatTimeDomainData(rawTimeBuf);
+          let sA = 0, sR = 0;
+          for (let i = 0; i < aTimeBuf.length; i++) {
+            sA += aTimeBuf[i] * aTimeBuf[i];
+            sR += rawTimeBuf[i] * rawTimeBuf[i];
+          }
+          accASq += sA / aTimeBuf.length;
+          accRawSq += sR / rawTimeBuf.length;
+          accFrames++;
+        }, 42);
+
+        setInterval(async () => {
+          if (accFrames === 0) return;
+          const meanASq = accASq / accFrames;
+          const meanRawSq = accRawSq / accFrames;
+          accASq = 0;
+          accRawSq = 0;
+          accFrames = 0;
+
+          const rmsA = Math.sqrt(meanASq);
+          const rmsRaw = Math.sqrt(meanRawSq);
+          const dbfsA = Math.max(-96, 20 * Math.log10(Math.max(rmsA, 1e-6)));
+          const rawDbfs = Math.max(-96, 20 * Math.log10(Math.max(rmsRaw, 1e-6)));
+
+          aAnalyser.getFloatFrequencyData(freqBuf);
+          const binHz = audioCtx.sampleRate / aAnalyser.fftSize;
+          const minBin = Math.max(4, Math.ceil(120 / binHz));
+          const maxBin = Math.min(freqBuf.length - 6, Math.floor(6000 / binHz));
+          let peakBin = minBin, peakVal = -160;
+          let bestProm = 0, promHz = 0;
+          for (let i = minBin; i <= maxBin; i++) {
+            if (freqBuf[i] > peakVal) { peakVal = freqBuf[i]; peakBin = i; }
+            let localSum = 0, cnt = 0;
+            for (let k = i - 6; k <= i + 6; k++) {
+              if (k < minBin || k > maxBin || Math.abs(k - i) <= 1) continue;
+              localSum += freqBuf[k];
+              cnt++;
+            }
+            if (cnt > 0) {
+              const prom = freqBuf[i] - (localSum / cnt);
+              if (prom > bestProm) { bestProm = prom; promHz = i * binHz; }
+            }
+          }
+          const peakHz = promHz > 0 ? promHz : peakBin * binHz;
 
           document.getElementById("dbVal").innerHTML = `${dbfsA.toFixed(1)} <small>dBFS</small>`;
           document.getElementById("hzVal").innerHTML = `${Math.round(peakHz)} <small>Hz</small>`;
-          document.getElementById("barFill").style.width = `${Math.max(3, Math.min(100, ((dbfsA + 70) / 60) * 100))}%`;
+          document.getElementById("barFill").style.width = `${Math.max(3, Math.min(100, ((dbfsA + 85) / 65) * 100))}%`;
 
+          if (postInFlight) return;
+          postInFlight = true;
           try {
-            await fetch("/api/metric", {
+            const resp = await fetch("/api/metric", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ dbfsA, rawDbfs: dbfsA, peakHz, tonalityDb: 0 })
+              body: JSON.stringify({
+                dbfsA: Number(dbfsA.toFixed(2)),
+                rawDbfs: Number(rawDbfs.toFixed(2)),
+                peakHz: Number(peakHz.toFixed(1)),
+                tonalityDb: Number(Math.max(0, bestProm).toFixed(2))
+              })
             });
-          } catch {}
+            if (resp.ok) {
+              consecutiveFail = 0;
+              if (statusEl.textContent !== "收音中") {
+                statusEl.textContent = "收音中";
+                statusEl.className = "pill ok";
+              }
+            } else {
+              throw new Error("HTTP " + resp.status);
+            }
+          } catch {
+            consecutiveFail++;
+            if (consecutiveFail >= 3) {
+              statusEl.textContent = "重连中";
+              statusEl.className = "pill";
+            }
+          } finally {
+            postInFlight = false;
+          }
         }, 125);
       } catch (err) {
         statusEl.textContent = "授权失败";

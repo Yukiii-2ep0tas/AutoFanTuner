@@ -316,7 +316,7 @@ public class FanControlExporterAndHardwareTests
     [Fact]
     public void QrCodeSvg_UsesResponsiveViewBoxAndSafetyCpuLimitIs100C()
     {
-        var svg = AutoFanTuner.Core.Audio.LocalHttpsServer.GenerateQrSvg("https://192.168.31.96:18443");
+        var svg = AutoFanTuner.Core.Audio.LocalHttpsServer.GenerateQrSvg("https://192.168.1.100:18443");
         Assert.Contains("viewBox=", svg);
         Assert.DoesNotContain("width=\"165\"", svg);
 
