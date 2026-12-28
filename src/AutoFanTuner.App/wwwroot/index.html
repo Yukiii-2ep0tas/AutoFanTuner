@@ -342,7 +342,7 @@
           </div>
         </header>
 
-        <!-- Clean 3-Substage M3 Stepper + Linear Progress -->
+        <!-- Clean 3-Substage M3 Stepper + Top Concise Status & Prominent Progress Row -->
         <div class="substage-bar">
           <div class="substage-tabs">
             <button class="sub-tab active" data-substage="1" id="pipe1">
@@ -360,12 +360,15 @@
               <span>瞬态波动与延时</span>
             </button>
           </div>
-          <div class="substage-prog-meta">
-            <span class="mono" id="calPercentText">0%</span>
-          </div>
         </div>
-        <div class="m3-progress-track is-thin">
-          <div class="m3-progress-bar" id="calProgressFill" style="width: 0%"></div>
+        <div class="cal-progress-block">
+          <div class="cal-step-hint" id="calStepHint">就绪，点击下方按钮开始测算</div>
+          <div class="cal-progress-row">
+            <span class="cal-percent-big mono" id="calPercentText">0%</span>
+            <div class="m3-progress-track flex-1">
+              <div class="m3-progress-bar" id="calProgressFill" style="width: 0%"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Stage 3-1 Drag-Pause Gate Prompt (shown when awaiting user placement after a fan sweep) -->
@@ -525,7 +528,7 @@
             <!-- Dedicated Fixed-Proportion High-DPI Chart Card -->
             <div class="m3-card-outlined telemetry-chart-card">
               <div class="chart-header">
-                <span class="label-lg" id="calStatusMsg">实时遥测曲线</span>
+                <span class="label-lg">实时遥测曲线</span>
                 <div class="chart-legend">
                   <span><i class="leg-line l-cpu"></i>CPU</span>
                   <span><i class="leg-line l-gpu"></i>GPU</span>

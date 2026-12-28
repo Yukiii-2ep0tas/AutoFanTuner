@@ -247,7 +247,7 @@ function handleBackendEvent(name, data) {
     document.getElementById("placementPromptBar")?.classList.add("hidden");
     setCalibratingUi(false);
     setNavState(3, "warn");
-    document.getElementById("calStatusMsg").textContent = data.reason;
+    setStepHint("已中止测算");
     renderChassisAndDock();
     showResultDialog("warn", "测算已中止", data.reason, true);
   }
@@ -947,6 +947,7 @@ function handleAwaitFanPlacement(ev) {
   const msg = document.getElementById("placementPromptMsg");
   if (msg) msg.textContent = `已完成 ${shortFanName(ev.fanName)} 扫频，请拖入机箱对应位置以继续`;
   if (bar) bar.classList.remove("hidden");
+  setStepHint(`等待拖入机箱定位：${shortFanName(ev.fanName)}`);
   renderChassisAndDock();
   renderIcons();
 }
@@ -1051,6 +1052,18 @@ function setSubStage(idx) {
     renderStageReport(idx, state.profile);
   } else {
     document.getElementById("stageReportHost").classList.add("hidden");
+  }
+
+  if (!state.isCalibrating) {
+    const idleHints = {
+      1: state.completedStage >= 1 ? "已完成声学扫频与定位" : "就绪：准备匹配转速与噪音",
+      2: state.completedStage >= 2 ? "已完成烤机散热与性能测算" : "就绪：准备烤机散热与算力拐点测算",
+      3: state.completedStage >= 3 ? "全部测算已完成" : "就绪：准备瞬态波动与延时测绘"
+    };
+    setStepHint(idleHints[idx] || "就绪");
+    const pct = state.completedStage >= idx ? 100 : 0;
+    document.getElementById("calPercentText").textContent = `${pct}%`;
+    document.getElementById("calProgressFill").style.width = `${pct}%`;
   }
 
   updateStageButtons();
@@ -1162,8 +1175,52 @@ window.addEventListener("keydown", ev => {
   if (ev.key === "Escape" && state.isCalibrating) rpc("stopCalibration").catch(() => {});
 });
 
+function setStepHint(text) {
+  const el = document.getElementById("calStepHint");
+  if (el) el.textContent = String(text || "").replace(/[·/]/g, " ");
+}
+
+function formatConciseStepHint(ev) {
+  const rawMsg = String(ev.message || "");
+  const fanShort = ev.activeFanName ? shortFanName(ev.activeFanName) : "";
+  const st = Number(ev.stageIndex || state.subStage || 1);
+
+  if (state.awaitingPlacementFanId && fanShort) {
+    return `等待拖入机箱定位：${fanShort}`;
+  }
+  if (rawMsg.includes("完成")) {
+    if (st === 1) return "阶段 3-1 完成，请确认风扇位置";
+    if (st === 2) return "阶段 3-2 完成，请继续阶段 3-3";
+    return "全部测算完成，已生成最优曲线";
+  }
+
+  if (st === 1) {
+    if (rawMsg.includes("水泵")) return `水泵保护降温中：${fanShort || "自动守护"}`;
+    if (rawMsg.includes("底噪")) return "正在采集环境底噪";
+    if (fanShort) return `正在匹配转速与噪音：${fanShort}`;
+    if (rawMsg.includes("底速")) return "正在准备底速静音基准";
+    return "正在匹配转速与噪音";
+  }
+
+  if (st === 2) {
+    if (rawMsg.includes("拐点") && fanShort) return `正在测试算力拐点：${fanShort}`;
+    if (rawMsg.includes("双烤风道") && fanShort) return `正在测试双烤风道：${fanShort}`;
+    if (fanShort) return `正在测试散热：${fanShort}`;
+    if (rawMsg.includes("双烤") || rawMsg.includes("双载")) return "正在测试：双烤满载热浸";
+    if (rawMsg.includes("GPU") && rawMsg.includes("低速")) return "正在测试：GPU 低速摸底";
+    if (rawMsg.includes("GPU") && rawMsg.includes("回归")) return "正在回归：GPU 45% 基准";
+    if (rawMsg.includes("GPU")) return "正在测试：GPU 满载散热";
+    if (rawMsg.includes("CPU") && rawMsg.includes("低速")) return "正在测试：CPU 低速算力摸底";
+    if (rawMsg.includes("CPU") && rawMsg.includes("回归")) return "正在回归：CPU 45% 基准";
+    if (rawMsg.includes("CPU")) return "正在测试：CPU 满载热浸";
+    return "正在测试：烤机散热与性能";
+  }
+
+  return "正在测试：瞬态波动与响应延时";
+}
+
 function updateCalibrationProgress(ev) {
-  document.getElementById("calStatusMsg").textContent = (ev.message || "实时遥测曲线").replace(/[·/]/g, " ");
+  setStepHint(formatConciseStepHint(ev));
   document.getElementById("calPercentText").textContent = `${Math.round(ev.overallPercent || 0)}%`;
   document.getElementById("calProgressFill").style.width = `${ev.overallPercent || 0}%`;
   if (ev.convergenceStatus) {
