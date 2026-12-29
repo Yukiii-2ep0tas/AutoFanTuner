@@ -328,13 +328,13 @@ async function blowPumpCandidate(fanId) {
   document.getElementById("btnStartPumpAuto")?.classList.add("hidden");
   document.getElementById("btnStopPumpAuto")?.classList.remove("hidden");
   const st = document.getElementById("pumpAutoStatusText");
-  if (st) st.textContent = `正在将 ${shortFanName(fan.name)} 拉满至 100% 持续 5 秒`;
+  if (st) st.textContent = `正在将 ${shortFanName(fan.name)} 加速至 100% 满转，到位后保持 10 秒`;
   const fill = document.getElementById("pumpAutoProgFill");
-  if (fill) fill.style.width = "6%";
+  if (fill) fill.style.width = "4%";
   renderPumpCandidates();
 
   try {
-    const res = await rpc("pulseFanChannel", { fanId, highPct: 100, lowPct: -1, holdMs: 5000 });
+    const res = await rpc("pulseFanChannel", { fanId, highPct: 100, lowPct: -1, holdMs: 10000 });
     state.pumpLocatorRunning = false;
     state.pumpLocatorActiveFanId = null;
     state.pumpLocatorPhase = "";

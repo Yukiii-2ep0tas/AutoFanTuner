@@ -368,7 +368,7 @@ public sealed class WebViewBridge : IDisposable
         var fanId = payload.GetProperty("fanId").GetString() ?? "";
         float highPct = payload.TryGetProperty("highPct", out var hEl) ? (float)hEl.GetDouble() : 100f;
         float lowPct = payload.TryGetProperty("lowPct", out var lEl) ? (float)lEl.GetDouble() : -1f;
-        int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 5000;
+        int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 10000;
         bool duringStage1Pause = _activeOrchestrator != null;
 
         _pumpCts?.Cancel();
