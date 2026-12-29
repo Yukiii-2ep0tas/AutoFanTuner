@@ -292,7 +292,12 @@ function updatePumpGateUi() {
 function showOnboardingStep(stepNum) {
   document.getElementById("guideStep1")?.classList.toggle("hidden", stepNum !== 1);
   document.getElementById("guideStep2")?.classList.toggle("hidden", stepNum !== 2);
-  if (stepNum === 2) renderPumpCandidates();
+  if (stepNum === 2) {
+    renderPumpCandidates();
+    if (state.report?.isAdmin) rpc("enterPumpLocatorSession").catch(() => {});
+  } else {
+    rpc("leavePumpLocatorSession").catch(() => {});
+  }
   renderIcons();
 }
 
@@ -305,6 +310,7 @@ function openOnboardingModal(startStep = 1) {
 
 function closeOnboardingModal() {
   if (state.pumpLocatorRunning) rpc("stopPumpLocator").catch(() => {});
+  rpc("leavePumpLocatorSession").catch(() => {});
   state.pumpLocatorRunning = false;
   state.pumpLocatorActiveFanId = null;
   state.pumpPromptFanId = null;
@@ -1767,6 +1773,9 @@ async function mockPreviewRpc(action, payload) {
   if (action === "selectAudio") {
     setTimeout(() => updateAudioMeter({ dbfsA: -54.2, peakFrequencyHz: 258, source: "手机局域网 HTTPS 预览" }), 180);
     return { url: "https://192.168.1.100:18443", qrSvg: `<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="#ffffff"/><rect x="8" y="8" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="13" y="13" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="17" y="17" width="8" height="8" fill="#1f1f1f"/><rect x="66" y="8" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="71" y="13" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="75" y="17" width="8" height="8" fill="#1f1f1f"/><rect x="8" y="66" width="26" height="26" rx="3" fill="#1f1f1f"/><rect x="13" y="71" width="16" height="16" rx="1.5" fill="#ffffff"/><rect x="17" y="75" width="8" height="8" fill="#1f1f1f"/><rect x="44" y="44" width="12" height="12" rx="2" fill="#0b57d0"/><rect x="64" y="64" width="14" height="14" rx="2" fill="#1f1f1f"/></svg>` };
+  }
+  if (action === "enterPumpLocatorSession" || action === "leavePumpLocatorSession") {
+    return { active: action === "enterPumpLocatorSession" };
   }
   if (action === "pulseFanChannel") {
     await new Promise(r => setTimeout(r, 900));

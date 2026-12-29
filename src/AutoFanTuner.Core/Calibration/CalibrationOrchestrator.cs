@@ -231,7 +231,46 @@ public sealed class CalibrationOrchestrator
     }
 
     /// <summary>
-    /// Holds a single fan at 100% speed continuously during Stage 3-1 placement pause until user drags & places the fan.
+    /// Builds a complete fan command map isolating one target fan at <paramref name="targetPct"/> while explicitly
+    /// pinning all other unlocked fans to quiet floor (20% case / 0% GPU) and keeping locked water pumps at 100%.
+    /// Prevents motherboard BIOS default curves from taking over non-target fans when FanControl is paused!
+    /// </summary>
+    public Dictionary<string, float> BuildIsolatedSingleFanCommands(string targetFanId, float targetPct)
+    {
+        var cmds = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var activeFans = _hw.GetFans().Where(f => !f.IsHidden && f.IsAvailable && !f.IsReadOnlyObservation);
+        foreach (var f in activeFans)
+        {
+            if (f.Id.Equals(targetFanId, StringComparison.OrdinalIgnoreCase))
+            {
+                cmds[f.Id] = Math.Clamp(targetPct, 0f, 100f);
+            }
+            else if (f.IsLocked && f.Role == FanRole.Pump)
+            {
+                cmds[f.Id] = 100f;
+            }
+            else if (!f.IsLocked)
+            {
+                cmds[f.Id] = f.Role == FanRole.GpuFan ? 0f : 20f;
+            }
+        }
+        return cmds;
+    }
+
+    /// <summary>
+    /// Pins all unlocked fans to quiet low speed (20% case / 0% GPU) and locked pumps to 100%
+    /// while the Pump Locator dialog holds FanControl paused, preventing BIOS default curves from spinning up.
+    /// </summary>
+    public async Task PinQuietFloorForPumpLocatorAsync(CancellationToken ct)
+    {
+        var cmds = BuildIsolatedSingleFanCommands(string.Empty, 20f);
+        if (cmds.Count > 0)
+            await _hw.SetAllFanSpeedsAsync(cmds, ct);
+    }
+
+    /// <summary>
+    /// Holds a single fan at 100% speed continuously during Stage 3-1 placement pause until user drags &amp; places the fan,
+    /// while explicitly holding all other unlocked fans at quiet 20% (GPU 0%, locked Pump 100%) so only the target roars.
     /// </summary>
     public async Task HoldSingleFanAtFullSpeedAsync(string fanId, CancellationToken ct)
     {
@@ -239,13 +278,15 @@ public sealed class CalibrationOrchestrator
         if (target == null) return;
 
         _holdingFullSpeedForPlacement = true;
-        _log.Info("Placement", $"用户点击「再吹一下」：将 [{target.Name}] 拉满至 100% 并持续保持，等待拖入定位后自动取消");
-        await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 100f }, ct);
+        var cmds = BuildIsolatedSingleFanCommands(target.Id, 100f);
+        _log.Info("Placement", $"用户点击「再吹一下」：将 [{target.Name}] 拉满至 100% 并压低其余未锁定风扇至底速，等待拖入定位后自动取消");
+        await _hw.SetAllFanSpeedsAsync(cmds, ct);
     }
 
     /// <summary>
-    /// Blows a single fan channel to 100%, waits via closed-loop RPM feedback until real tach RPM actually reaches
-    /// and stabilizes at 100% full speed, then holds for the full requested duration (default 10s) before stopping.
+    /// Blows a single fan channel to 100% while pinning all other unlocked fans at quiet 20% (preventing BIOS takeover),
+    /// waits via closed-loop RPM feedback until real tach RPM reaches 100%, then holds for the full duration (default 10s).
+    /// Includes a live CPU idle temperature guard in case a suppressed non-target fan is an unidentified water pump.
     /// </summary>
     public async Task PulseSingleFanAsync(string fanId, float highPct, float lowPct, int holdMs, bool keepLowAfter, CancellationToken ct)
     {
@@ -255,17 +296,19 @@ public sealed class CalibrationOrchestrator
 
         var baseSnap = ReadAugmentedSnapshot(double.NaN);
         float baseCpuC = baseSnap.CpuTempC;
+        float cpuGuardC = Math.Clamp(baseCpuC + 10f, 68f, 76f);
         float clampedHigh = Math.Clamp(highPct, 20f, 100f);
         int scaledHold = _fastSimulationTiming ? 80 : Math.Clamp(holdMs, 1500, 20000);
         int stepMs = _fastSimulationTiming ? 30 : 400;
 
         double startRpm = baseSnap.FanRpms.TryGetValue(target.Id, out var sr) ? sr : target.CurrentRpm;
         double startPct = baseSnap.FanCommands.TryGetValue(target.Id, out var sp) ? sp : target.CurrentPercent;
-        _log.Info("PumpLocator", $"吹一下 [{target.Name}]: 初始 {startRpm:F0} RPM ({startPct:F0}%)，拉满 {clampedHigh:F0}%，等待实测转速到位后保持 {scaledHold / 1000.0:F1}s");
+        _log.Info("PumpLocator", $"吹一下 [{target.Name}]: 初始 {startRpm:F0} RPM ({startPct:F0}%)，拉满 {clampedHigh:F0}%（其余未锁定风扇压低至 20% 防 BIOS 接管），等待实测转速到位后保持 {scaledHold / 1000.0:F1}s");
 
+        bool rescuedOtherFans = false;
         try
         {
-            var highCmds = new Dictionary<string, float> { [target.Id] = clampedHigh };
+            var highCmds = BuildIsolatedSingleFanCommands(target.Id, clampedHigh);
             await _hw.SetAllFanSpeedsAsync(highCmds, ct);
 
             // Phase 1: Closed-loop wait until hardware PWM feedback >= 97% AND real RPM stabilizes at 100% peak (up to 12s)
@@ -287,11 +330,21 @@ public sealed class CalibrationOrchestrator
                     double curPct = rs.FanCommands.TryGetValue(target.Id, out var cp) ? cp : clampedHigh;
                     peakSettledRpm = Math.Max(peakSettledRpm, curRpm);
 
-                    // Re-assert 100% once if motherboard/FanControl exit transiently reset PWM below 95%
+                    // Thermal safety guard: if suppressing an unidentified motherboard fan causes idle CPU spike, release non-target fans to 100%
+                    if (!rescuedOtherFans && rs.CpuTempC >= cpuGuardC)
+                    {
+                        rescuedOtherFans = true;
+                        _log.Warn("PumpGuard", $"吹风期间空载 CPU 升至 {rs.CpuTempC:F1}°C (≥ {cpuGuardC:F0}°C)，立即将非目标主板通道拉至 100% 保护未识别水泵");
+                        foreach (var other in allFans.Where(o => o.Role != FanRole.GpuFan && !o.Id.Equals(target.Id, StringComparison.OrdinalIgnoreCase)))
+                            highCmds[other.Id] = 100f;
+                        await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+                    }
+
+                    // Re-assert full command map once if motherboard/FanControl exit transiently reset PWM below 95%
                     if (!reasserted && rampSw.ElapsedMilliseconds >= 1000 && curPct < clampedHigh - 5.0)
                     {
                         reasserted = true;
-                        _log.Info("PumpLocator", $"[{target.Name}] 检测到反馈转速比例仅 {curPct:F0}%，重新下发 {clampedHigh:F0}%");
+                        _log.Info("PumpLocator", $"[{target.Name}] 检测到反馈转速比例仅 {curPct:F0}%，重新下发 {clampedHigh:F0}% 及底速抑制");
                         await _hw.SetAllFanSpeedsAsync(highCmds, ct);
                         rpmWindow.Clear();
                         continue;
@@ -342,6 +395,16 @@ public sealed class CalibrationOrchestrator
                 await Task.Delay(remainDelay, ct);
                 var snap = ReadAugmentedSnapshot(double.NaN);
                 double curRpm = snap.FanRpms.TryGetValue(target.Id, out var r) ? r : peakSettledRpm;
+
+                if (!_fastSimulationTiming && !rescuedOtherFans && snap.CpuTempC >= cpuGuardC)
+                {
+                    rescuedOtherFans = true;
+                    _log.Warn("PumpGuard", $"100% 保持期间空载 CPU 升至 {snap.CpuTempC:F1}°C，立即将非目标主板通道拉至 100% 保护水泵");
+                    foreach (var other in allFans.Where(o => o.Role != FanRole.GpuFan && !o.Id.Equals(target.Id, StringComparison.OrdinalIgnoreCase)))
+                        highCmds[other.Id] = 100f;
+                    await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+                }
+
                 double frac = Math.Clamp((double)holdSw.ElapsedMilliseconds / scaledHold, 0, 1);
                 int secLeft = Math.Max(1, (int)Math.Ceiling((scaledHold - holdSw.ElapsedMilliseconds) / 1000.0));
                 PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
@@ -359,7 +422,7 @@ public sealed class CalibrationOrchestrator
 
             if (lowPct >= 0)
             {
-                var lowCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(lowPct, 0f, 100f) };
+                var lowCmds = BuildIsolatedSingleFanCommands(target.Id, Math.Clamp(lowPct, 0f, 100f));
                 await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
                 for (int e = 0; e < scaledHold; e += stepMs)
                 {
@@ -373,9 +436,11 @@ public sealed class CalibrationOrchestrator
         }
         finally
         {
-            if (keepLowAfter)
+            if (keepLowAfter && !rescuedOtherFans)
             {
-                await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 20f }, CancellationToken.None);
+                float afterTargetPct = (target.IsLocked && target.Role == FanRole.Pump) ? 100f : (target.Role == FanRole.GpuFan ? 0f : 20f);
+                var quietCmds = BuildIsolatedSingleFanCommands(target.Id, afterTargetPct);
+                await _hw.SetAllFanSpeedsAsync(quietCmds, CancellationToken.None);
             }
             else
             {

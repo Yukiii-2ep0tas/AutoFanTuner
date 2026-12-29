@@ -13,6 +13,30 @@ namespace AutoFanTuner.Core.Tests;
 public class V1ReleasePhysicsAndSolverTests
 {
     [Fact]
+    public async Task BuildIsolatedSingleFanCommands_PinsNonTargetFansQuietAndPreservesLockedPump()
+    {
+        using var sim = new AutoFanTuner.Core.Hardware.SimulatedHardwareBackend(timeScale: 15.0);
+        await sim.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(sim, null, cpu, gpu, fastSimulationTiming: true);
+
+        // Blowing locked Pump (#4) must pin Top (#0) & Rear (#5) to quiet 20%, GPU to 0%, and Pump to 100%
+        var pumpBlow = orch.BuildIsolatedSingleFanCommands("/lpc/it8689e/control/4", 100f);
+        Assert.Equal(100f, pumpBlow["/lpc/it8689e/control/4"]);
+        Assert.Equal(20f, pumpBlow["/lpc/it8689e/control/0"]);
+        Assert.Equal(20f, pumpBlow["/lpc/it8689e/control/5"]);
+        Assert.Equal(0f, pumpBlow["ADLX/AMD Radeon RX 9070 XT/768/control"]);
+
+        // Blowing Top (#0) must keep locked Pump at 100%, Rear at 20%, GPU at 0%, Top at 100%
+        var topBlow = orch.BuildIsolatedSingleFanCommands("/lpc/it8689e/control/0", 100f);
+        Assert.Equal(100f, topBlow["/lpc/it8689e/control/0"]);
+        Assert.Equal(100f, topBlow["/lpc/it8689e/control/4"]);
+        Assert.Equal(20f, topBlow["/lpc/it8689e/control/5"]);
+        Assert.Equal(0f, topBlow["ADLX/AMD Radeon RX 9070 XT/768/control"]);
+    }
+
+    [Fact]
     public void FinalizePerFanAcousticCurve_ImmuneToCrossFanDriftAndMouseClickSpike()
     {
         // Replays real RX 9070 XT raw dBFS data where earlier floor was -78.1..-79.45 dBFS

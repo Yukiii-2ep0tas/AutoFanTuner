@@ -50,6 +50,8 @@ public sealed class WebViewBridge : IDisposable
     private CalibrationProfile? _currentProfile;
     private string? _lastBackupPath;
     private bool _pausedFanControlForCalibration;
+    private bool _pumpLocatorSessionActive;
+    private bool _pausedFanControlForPumpSession;
     private bool _externalPumpConfirmed;
 
     private System.Threading.Timer? _livePollTimer;
@@ -107,6 +109,8 @@ public sealed class WebViewBridge : IDisposable
                     "setFanPlacement" => HandleSetFanPlacement(payload),
                     "startPumpLocator" => await HandleStartPumpLocatorAsync(),
                     "stopPumpLocator" => HandleStopPumpLocator(),
+                    "enterPumpLocatorSession" => await HandleEnterPumpLocatorSessionAsync(),
+                    "leavePumpLocatorSession" => await HandleLeavePumpLocatorSessionAsync(),
                     "pulseFanChannel" => await HandlePulseFanChannelAsync(payload),
                     "holdFanFullSpeed" => await HandleHoldFanFullSpeedAsync(payload),
                     "confirmPumpChannel" => HandleConfirmPumpChannel(payload),
@@ -359,6 +363,38 @@ public sealed class WebViewBridge : IDisposable
         return new { stopped = true };
     }
 
+    private async Task<object> HandleEnterPumpLocatorSessionAsync()
+    {
+        if (_isCalibrating || _backend == null || !FanControlDiscovery.IsAdministrator())
+            return new { active = false };
+
+        if (!_pumpLocatorSessionActive)
+        {
+            _pumpLocatorSessionActive = true;
+            _pausedFanControlForPumpSession = await PauseFanControlIfRunningAsync();
+        }
+        var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+        await orch.PinQuietFloorForPumpLocatorAsync(CancellationToken.None);
+        return new { active = true, pausedFanControl = _pausedFanControlForPumpSession };
+    }
+
+    private async Task<object> HandleLeavePumpLocatorSessionAsync()
+    {
+        if (!_pumpLocatorSessionActive) return new { active = false };
+        _pumpLocatorSessionActive = false;
+        try { _pumpCts?.Cancel(); } catch { }
+        if (!_isCalibrating && _backend != null)
+        {
+            try { await _backend.RestoreDefaultsAsync(); } catch { }
+        }
+        if (_pausedFanControlForPumpSession)
+        {
+            _pausedFanControlForPumpSession = false;
+            ResumeFanControlIfPaused();
+        }
+        return new { active = false };
+    }
+
     private async Task<object> HandlePulseFanChannelAsync(JsonElement payload)
     {
         if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
@@ -376,7 +412,9 @@ public sealed class WebViewBridge : IDisposable
         _pumpCts = new CancellationTokenSource();
         var ct = _pumpCts.Token;
 
-        bool pausedFc = !duringStage1Pause && await PauseFanControlIfRunningAsync();
+        // If the Pump Locator dialog already holds the session open, avoid repeating the 5.7s exit/relaunch cycle!
+        bool pausedFcHere = !duringStage1Pause && !_pumpLocatorSessionActive && await PauseFanControlIfRunningAsync();
+        bool keepQuietAfter = duringStage1Pause || _pumpLocatorSessionActive;
         bool prevCal = _isCalibrating;
         if (!duringStage1Pause) _isCalibrating = true;
 
@@ -387,7 +425,7 @@ public sealed class WebViewBridge : IDisposable
             orch.PumpLocatorProgressUpdated += OnProgress;
             try
             {
-                await orch.PulseSingleFanAsync(fanId, highPct, lowPct, holdMs, keepLowAfter: duringStage1Pause, ct);
+                await orch.PulseSingleFanAsync(fanId, highPct, lowPct, holdMs, keepLowAfter: keepQuietAfter, ct);
             }
             finally
             {
@@ -404,7 +442,7 @@ public sealed class WebViewBridge : IDisposable
             if (!duringStage1Pause)
             {
                 _isCalibrating = prevCal;
-                if (pausedFc) ResumeFanControlIfPaused();
+                if (pausedFcHere) ResumeFanControlIfPaused();
             }
         }
     }
@@ -1011,6 +1049,11 @@ public sealed class WebViewBridge : IDisposable
         _localHttps?.Dispose();
         if (_activeAudio is WasapiAudioSource w) w.Dispose();
         _backend?.Dispose();
-        if (_pausedFanControlForCalibration) ResumeFanControlIfPaused();
+        if (_pausedFanControlForCalibration || _pausedFanControlForPumpSession)
+        {
+            _pausedFanControlForCalibration = false;
+            _pausedFanControlForPumpSession = false;
+            ResumeFanControlIfPaused();
+        }
     }
 }
