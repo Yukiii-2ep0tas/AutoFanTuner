@@ -1,0 +1,44 @@
+name: AutoFan Tuner CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-lint:
+    name: Build, Test & UI Redline Checks (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Restore dependencies
+        run: dotnet restore AutoFanTuner.sln
+
+      - name: Build solution (Release)
+        run: dotnet build AutoFanTuner.sln -c Release --no-restore
+
+      - name: Run unit tests (xUnit)
+        run: dotnet test AutoFanTuner.sln -c Release --no-build --verbosity normal
+
+      - name: Run JS syntax and UI redline checks
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-ui-redlines.ps1

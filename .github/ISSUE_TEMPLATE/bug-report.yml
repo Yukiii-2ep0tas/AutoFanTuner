@@ -1,0 +1,52 @@
+name: 问题反馈（Bug Report）
+description: 反馈程序崩溃、收音异常、烤机或曲线导出错误
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本与 Windows 版本
+      placeholder: 例如 AutoFan Tuner v1.0.0 / Windows 11 24H2 x64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: step
+    attributes:
+      label: 问题发生的环节
+      options:
+        - 首次引导 / 水泵定位（吹一下）
+        - 步骤 1：硬件检测
+        - 步骤 2：手机 / 麦克风收音配置与校验
+        - 步骤 3-1：风扇噪音测试
+        - 步骤 3-2：散热-噪音匹配测试
+        - 步骤 3-3：瞬态热负载测试
+        - 步骤 4：曲线求解与 FanControl 导出
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与现象描述
+      description: 清晰描述触发步骤、预期行为和实际结果（可附截图）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: 硬件环境
+      placeholder: CPU / GPU / 主板 / FanControl 版本 / 手机收音方式（局域网 HTTPS 或电脑麦克风）
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 对应日志（强烈建议附带）
+      description: 请拖拽上传 `%LOCALAPPDATA%\AutoFanTuner\logs\autofan_YYYYMMDD.log` 或粘贴报错前后日志。
+    validations:
+      required: false

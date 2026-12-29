@@ -83,10 +83,26 @@ dotnet publish src/AutoFanTuner.App/AutoFanTuner.App.csproj -c Release -r win-x6
 
 ---
 
+## 硬件支持矩阵
+
+| 硬件平台 | 支持状态 | 说明 |
+| :--- | :--- | :--- |
+| AMD Ryzen CPU（含 PBO 温度墙） | 已实机完整验证 | 温度、功耗、算力倍率与双烤热阻模型均已实机跑通 |
+| AMD Radeon RX 7000 / 9000 GPU | 已实机完整验证 | 通过原生 `amdadlx64.dll` (ADLX) 实现精确控速与热功率读取 |
+| 主板 SuperIO 风扇（IT86xx / NCT67xx 等） | 已实机完整验证 | 基于 `LibreHardwareMonitorLib + PawnIO`，支持零转速停转唤醒探测 |
+| Intel Core CPU（12/13/14 代 / Core Ultra） | 社区适配中（欢迎 PR） | 基础传感已通过 LHM 接入；欢迎实机验证 TJMax 看门狗、大小核频率与 PL2-PL1 热平衡 |
+| NVIDIA GeForce GPU（RTX / GTX） | 社区适配中（欢迎 PR） | 基础传感已通过 LHM 接入；欢迎实机验证 NVAPI 多扇通道、30% 起转底线与 FanControl v262 路径 |
+
+---
+
 ## 项目结构
 
 ```text
 auto_fan/
+├── AGENTS.md               # 面向 AI 编程助手的仓库架构、验证命令与工程红线规范
+├── CONTRIBUTING.md         # 面向贡献者的开发协作指南与 Intel / NVIDIA 硬件适配说明
+├── .github/                # GitHub Actions CI（编译 / 单测 / UI 红线）与 Issue / PR 模板
+├── scripts/                # 本地与 CI 复用的前端语法与 UI 红线自动校验脚本
 ├── docs/                   # 方案调研报告与产品需求文档
 ├── src/
 │   ├── AutoFanTuner.Core/  # 硬件层(LHM/PawnIO/ADLX)、声学DSP、烤机引擎、自适应标定、白盒求解器、FanControl导出器
@@ -95,6 +111,15 @@ auto_fan/
 ├── relay-docker/           # 可选 Docker 轻量中继服务
 └── tests/                  # xUnit 单元测试（A-计权DSP、指数判稳、局部底噪、热阻建模、4类主机求解器与JSON导出）
 ```
+
+---
+
+## 参与贡献
+
+非常欢迎提交 Issue 或 Pull Request，特别是 **Intel CPU** 与 **NVIDIA GPU** 平台的实机日志回报与适配代码：
+
+- 人类贡献者请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)（包含 Fork/PR 流程、硬件适配清单与必附日志说明）。
+- 使用 AI 编程助手（Antigravity、Codex、Claude Code、Cursor、Copilot 等）协助开发时，请先让其阅读 [AGENTS.md](AGENTS.md)。
 
 ---
 

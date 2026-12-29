@@ -1,0 +1,74 @@
+name: 硬件适配 / 兼容性回报（Intel / NVIDIA / 主板）
+description: 反馈 Intel CPU、NVIDIA GPU 或特定主板传感器的识别、控速或 FanControl 导出适配需求
+title: "[Hardware]: "
+labels: ["hardware-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢协助完善 AutoFan Tuner 的跨平台硬件支持！请尽量完整填写以下信息，并附上实机日志，便于社区与 AI 助手快速定位与开发 PR。
+
+  - type: dropdown
+    id: hardware-category
+    attributes:
+      label: 适配硬件类别
+      options:
+        - Intel CPU（温度 / 功耗 / TJMax / 大小核频率）
+        - NVIDIA GPU（NVAPI 控速 / 多通道风扇 / Zero-RPM / FanControl 路径）
+        - 主板 SuperIO 风扇或温度传感器
+        - AMD CPU / GPU 兼容性问题
+        - 其他硬件
+    validations:
+      required: true
+
+  - type: input
+    id: cpu-model
+    attributes:
+      label: CPU 型号
+      placeholder: 例如 Intel Core i7-14700K / Core Ultra 7 265K
+    validations:
+      required: true
+
+  - type: input
+    id: gpu-model
+    attributes:
+      label: GPU 型号
+      placeholder: 例如 NVIDIA GeForce RTX 4080 SUPER
+    validations:
+      required: true
+
+  - type: input
+    id: motherboard
+    attributes:
+      label: 主板型号与散热方式
+      placeholder: 例如 华硕 ROG Z790-A / 360 一体水冷
+    validations:
+      required: true
+
+  - type: input
+    id: fancontrol-version
+    attributes:
+      label: FanControl 版本与 AutoFan Tuner 版本
+      placeholder: 例如 FanControl v262 / AutoFan Tuner v1.0.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实测现象与期望行为
+      description: 说明风扇是否能识别、吹一下/调速是否生效、温度/功耗读数是否准确、导出 JSON 导入 FanControl 后是否报错。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与配置文件附件
+      description: |
+        请将以下文件拖拽上传到此处（或粘贴关键日志片段，提交前请检查不含个人隐私信息）：
+        1. `%LOCALAPPDATA%\AutoFanTuner\logs\autofan_YYYYMMDD.log`
+        2. `%LOCALAPPDATA%\AutoFanTuner\latest_profile.json`
+        3. 若已导出，请附带 `AutoFan_Curves_Summary.csv` 或 FanControl 现有配置中的 Controls / TemperatureSensors 片段
+    validations:
+      required: false
