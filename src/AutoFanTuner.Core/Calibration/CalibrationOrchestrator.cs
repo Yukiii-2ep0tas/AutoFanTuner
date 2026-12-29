@@ -318,7 +318,7 @@ public sealed class CalibrationOrchestrator
                 const int maxRampMs = 12000;
                 var rampSw = Stopwatch.StartNew();
                 var rpmWindow = new Queue<double>();
-                bool reasserted = false;
+                int reassertCount = 0;
 
                 while (rampSw.ElapsedMilliseconds < maxRampMs)
                 {
@@ -340,11 +340,11 @@ public sealed class CalibrationOrchestrator
                         await _hw.SetAllFanSpeedsAsync(highCmds, ct);
                     }
 
-                    // Re-assert full command map once if motherboard/FanControl exit transiently reset PWM below 95%
-                    if (!reasserted && rampSw.ElapsedMilliseconds >= 1000 && curPct < clampedHigh - 5.0)
+                    // Re-assert full command map up to 4 times if anything transiently reset PWM below target
+                    if (reassertCount < 4 && rampSw.ElapsedMilliseconds >= 800 && curPct < clampedHigh - 5.0)
                     {
-                        reasserted = true;
-                        _log.Info("PumpLocator", $"[{target.Name}] 检测到反馈转速比例仅 {curPct:F0}%，重新下发 {clampedHigh:F0}% 及底速抑制");
+                        reassertCount++;
+                        _log.Info("PumpLocator", $"[{target.Name}] 检测到反馈转速比例仅 {curPct:F0}%，第 {reassertCount} 次重新下发 {clampedHigh:F0}% 及底速抑制");
                         await _hw.SetAllFanSpeedsAsync(highCmds, ct);
                         rpmWindow.Clear();
                         continue;
@@ -379,7 +379,13 @@ public sealed class CalibrationOrchestrator
                         if (maxW - minW <= tol)
                         {
                             peakSettledRpm = curRpm;
-                            _log.Info("PumpLocator", $"[{target.Name}] 实际转速已达到 100% 满转 ({curRpm:F0} RPM, 反馈 {curPct:F0}%, 加速耗时 {rampSw.Elapsed.TotalSeconds:F1}s)，开始保持 {scaledHold / 1000.0:F0}s");
+                            var allRpmSummary = string.Join(", ", allFans.Select(f =>
+                            {
+                                double fr = rs.FanRpms.TryGetValue(f.Id, out var v) ? v : 0;
+                                double fp = rs.FanCommands.TryGetValue(f.Id, out var c) ? c : f.CurrentPercent;
+                                return $"{f.Name}={fr:F0}RPM({fp:F0}%)";
+                            }));
+                            _log.Info("PumpLocator", $"[{target.Name}] 实际转速已达到 100% 满转 ({curRpm:F0} RPM, 加速耗时 {rampSw.Elapsed.TotalSeconds:F1}s)，开始保持 {scaledHold / 1000.0:F0}s | 全扇状态: {allRpmSummary}");
                             break;
                         }
                     }
@@ -388,13 +394,22 @@ public sealed class CalibrationOrchestrator
 
             // Phase 2: Sustained 10-second full-speed hold AFTER reaching 100% RPM
             var holdSw = Stopwatch.StartNew();
+            TelemetrySnapshot lastHoldSnap = baseSnap;
             while (holdSw.ElapsedMilliseconds < scaledHold)
             {
                 ct.ThrowIfCancellationRequested();
                 int remainDelay = Math.Min(stepMs, Math.Max(20, scaledHold - (int)holdSw.ElapsedMilliseconds));
                 await Task.Delay(remainDelay, ct);
                 var snap = ReadAugmentedSnapshot(double.NaN);
+                lastHoldSnap = snap;
                 double curRpm = snap.FanRpms.TryGetValue(target.Id, out var r) ? r : peakSettledRpm;
+                double curPct = snap.FanCommands.TryGetValue(target.Id, out var cp) ? cp : clampedHigh;
+
+                if (!_fastSimulationTiming && curPct < clampedHigh - 5.0)
+                {
+                    _log.Warn("PumpLocator", $"[{target.Name}] 保持期间反馈跌至 {curPct:F0}%，立即补发 {clampedHigh:F0}%");
+                    await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+                }
 
                 if (!_fastSimulationTiming && !rescuedOtherFans && snap.CpuTempC >= cpuGuardC)
                 {
@@ -418,6 +433,17 @@ public sealed class CalibrationOrchestrator
                     OverallPercent = Math.Round(20.0 + frac * 80.0, 1),
                     Message = $"{target.Name} 已达 100% 满转（{curRpm:F0} RPM），保持中（剩余 {secLeft} 秒）"
                 });
+            }
+
+            if (!_fastSimulationTiming)
+            {
+                var endSummary = string.Join(", ", allFans.Select(f =>
+                {
+                    double fr = lastHoldSnap.FanRpms.TryGetValue(f.Id, out var v) ? v : 0;
+                    double fp = lastHoldSnap.FanCommands.TryGetValue(f.Id, out var c) ? c : f.CurrentPercent;
+                    return $"{f.Name}={fr:F0}RPM({fp:F0}%)";
+                }));
+                _log.Info("PumpLocator", $"[{target.Name}] 100% 保持结束 | 全扇实测: {endSummary}");
             }
 
             if (lowPct >= 0)

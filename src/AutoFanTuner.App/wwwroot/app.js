@@ -294,8 +294,19 @@ function showOnboardingStep(stepNum) {
   document.getElementById("guideStep2")?.classList.toggle("hidden", stepNum !== 2);
   if (stepNum === 2) {
     renderPumpCandidates();
-    if (state.report?.isAdmin) rpc("enterPumpLocatorSession").catch(() => {});
+    if (state.report?.isAdmin) {
+      const st = document.getElementById("pumpAutoStatusText");
+      if (st) st.textContent = "正在独占风扇控制总线并压低背景风噪...";
+      state.pumpSessionPromise = rpc("enterPumpLocatorSession")
+        .then(() => {
+          if (!state.pumpLocatorRunning && !state.pumpPromptFanId && st) {
+            st.textContent = "总线就绪：点击「吹一下」等待风扇达 100% 满转后保持 10 秒";
+          }
+        })
+        .catch(() => {});
+    }
   } else {
+    state.pumpSessionPromise = null;
     rpc("leavePumpLocatorSession").catch(() => {});
   }
   renderIcons();
@@ -334,12 +345,15 @@ async function blowPumpCandidate(fanId) {
   document.getElementById("btnStartPumpAuto")?.classList.add("hidden");
   document.getElementById("btnStopPumpAuto")?.classList.remove("hidden");
   const st = document.getElementById("pumpAutoStatusText");
-  if (st) st.textContent = `正在将 ${shortFanName(fan.name)} 加速至 100% 满转，到位后保持 10 秒`;
+  if (st) st.textContent = `正在接管风扇总线并将 ${shortFanName(fan.name)} 加速至 100% 满转...`;
   const fill = document.getElementById("pumpAutoProgFill");
   if (fill) fill.style.width = "4%";
   renderPumpCandidates();
 
   try {
+    if (state.pumpSessionPromise) {
+      await state.pumpSessionPromise;
+    }
     const res = await rpc("pulseFanChannel", { fanId, highPct: 100, lowPct: -1, holdMs: 10000 });
     state.pumpLocatorRunning = false;
     state.pumpLocatorActiveFanId = null;

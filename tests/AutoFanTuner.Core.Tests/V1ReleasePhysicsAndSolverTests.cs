@@ -37,6 +37,148 @@ public class V1ReleasePhysicsAndSolverTests
     }
 
     [Fact]
+    public async Task PulseSingleFanAsync_RealTimeInertia_Reaches100PercentHoldsFullDurationAndSuppressesOtherFans()
+    {
+        using var hw = new InertiaBiosContestBackend();
+        await hw.InitializeAsync();
+        using var cpu = new CpuStressGenerator(1);
+        using var gpu = new GpuStressGenerator();
+        var orch = new CalibrationOrchestrator(hw, null, cpu, gpu, fastSimulationTiming: false);
+
+        var phases = new List<PumpLocatorProgressEvent>();
+        orch.PumpLocatorProgressUpdated += ev => phases.Add(ev);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await orch.PulseSingleFanAsync("/lpc/0", highPct: 100f, lowPct: -1f, holdMs: 2500, keepLowAfter: true, CancellationToken.None);
+        sw.Stop();
+
+        // 1. Must actually reach closed-loop 100% RPM BEFORE starting the 2.5s hold (total >= 5.0s)
+        Assert.True(sw.Elapsed.TotalSeconds >= 4.8,
+            $"Expected spin-up + 2.5s full hold >= 4.8s, actual {sw.Elapsed.TotalSeconds:F2}s");
+        Assert.Contains(phases, p => p.Phase.Contains("加速至 100%"));
+        Assert.Contains(phases, p => p.Phase.Contains("100% 保持"));
+
+        // 2. During the entire 100% hold phase, target fan #1 MUST stay >= 2200 RPM (100%)
+        var holdEvents = phases.Where(p => p.Phase.Contains("100% 保持")).ToList();
+        Assert.True(holdEvents.Count >= 4, $"Expected >= 4 live hold updates, got {holdEvents.Count}");
+        Assert.All(holdEvents, ev => Assert.True(ev.CurrentRpm >= 2200,
+            $"Target fan #1 dropped below 2200 RPM during hold: {ev.CurrentRpm} RPM"));
+
+        // 3. Non-target Rear fan #6 MUST NEVER be taken over by BIOS (max command <= 20%, max RPM <= 700)
+        Assert.True(hw.MaxObservedOtherFanPct <= 20.5f,
+            $"Non-target fan #6 was NOT suppressed! Max PWM={hw.MaxObservedOtherFanPct}%");
+        Assert.True(hw.MaxObservedOtherFanRpm <= 720f,
+            $"Non-target fan #6 spun up! Max RPM={hw.MaxObservedOtherFanRpm}");
+
+        // 4. Locked water pump #5 MUST stay pinned at 100% throughout
+        Assert.True(hw.MinObservedPumpPct >= 99.0f,
+            $"Locked pump #5 dropped to {hw.MinObservedPumpPct}%");
+
+        // 5. With keepLowAfter=true (pump locator session), target fan #1 drops cleanly back to 20% at end
+        Assert.Equal(20f, hw.FinalCommands["/lpc/0"]);
+        Assert.Equal(20f, hw.FinalCommands["/lpc/5"]);
+        Assert.Equal(100f, hw.FinalCommands["/lpc/4"]);
+    }
+
+    private sealed class InertiaBiosContestBackend : AutoFanTuner.Core.Hardware.IHardwareBackend
+    {
+        private readonly List<FanControlChannel> _fans = new();
+        private readonly Dictionary<string, float> _cmd = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, float> _rpm = new(StringComparer.OrdinalIgnoreCase);
+        private readonly DateTime _startUtc = DateTime.UtcNow;
+        private DateTime _lastTick = DateTime.UtcNow;
+        private bool _injectedTransientReset;
+
+        public ControlBackendMode Mode => ControlBackendMode.DirectLhm;
+        public bool IsInitialized { get; private set; }
+        public float MaxObservedOtherFanPct { get; private set; }
+        public float MaxObservedOtherFanRpm { get; private set; }
+        public float MinObservedPumpPct { get; private set; } = 100f;
+        public Dictionary<string, float> FinalCommands => new(_cmd);
+
+        public Task InitializeAsync(CancellationToken ct = default)
+        {
+            _fans.AddRange(new[]
+            {
+                new FanControlChannel { Id = "/lpc/0", FanControlId = "/lpc/0", Name = "[顶部] 风扇 #1", Role = FanRole.CaseOrRadiator, IsAvailable = true, CurrentPercent = 15, CurrentRpm = 500 },
+                new FanControlChannel { Id = "/lpc/4", FanControlId = "/lpc/4", Name = "[水泵] 风扇 #5", Role = FanRole.Pump, IsLocked = true, IsAvailable = true, CurrentPercent = 100, CurrentRpm = 2350 },
+                new FanControlChannel { Id = "/lpc/5", FanControlId = "/lpc/5", Name = "[背部] 风扇 #6", Role = FanRole.CaseOrRadiator, IsAvailable = true, CurrentPercent = 20, CurrentRpm = 600 }
+            });
+            foreach (var f in _fans) { _cmd[f.Id] = f.CurrentPercent; _rpm[f.Id] = f.CurrentRpm; }
+            IsInitialized = true;
+            return Task.CompletedTask;
+        }
+
+        public IReadOnlyList<FanControlChannel> GetFans() => _fans;
+        public IReadOnlyList<TempSensorInfo> GetTempSensors() => Array.Empty<TempSensorInfo>();
+        public void NotifySyntheticLoad(float cpu, float gpu) { }
+
+        public Task SetFanSpeedAsync(string fanId, float percent, CancellationToken ct = default)
+            => SetAllFanSpeedsAsync(new Dictionary<string, float> { [fanId] = percent }, ct);
+
+        public Task SetAllFanSpeedsAsync(IReadOnlyDictionary<string, float> commands, CancellationToken ct = default)
+        {
+            // Simulate BIOS revving any unlocked fan that was NOT explicitly commanded!
+            foreach (var f in _fans)
+            {
+                if (commands.TryGetValue(f.Id, out var pct))
+                {
+                    _cmd[f.Id] = pct;
+                    f.CurrentPercent = pct;
+                }
+                else if (!f.IsLocked)
+                {
+                    _cmd[f.Id] = 68f; // Aggressive BIOS default takeover!
+                    f.CurrentPercent = 68f;
+                }
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task RestoreDefaultsAsync() => Task.CompletedTask;
+
+        public TelemetrySnapshot SampleTelemetry()
+        {
+            var now = DateTime.UtcNow;
+            double dt = Math.Clamp((now - _lastTick).TotalSeconds, 0.05, 1.0);
+            _lastTick = now;
+
+            // Simulate a transient 24% PWM glitch 0.6s after start to verify auto-reassert recovery!
+            if (!_injectedTransientReset && (now - _startUtc).TotalSeconds >= 0.6)
+            {
+                _injectedTransientReset = true;
+                _cmd["/lpc/0"] = 24f;
+                _fans[0].CurrentPercent = 24f;
+            }
+
+            foreach (var f in _fans)
+            {
+                float targetRpm = f.Role == FanRole.Pump
+                    ? 2350f
+                    : (300f + _cmd[f.Id] * 20.2f); // 20% -> 704 RPM, 100% -> 2320 RPM
+                // Realistic 1.0s first-order rotational inertia
+                float alpha = (float)(1.0 - Math.Exp(-dt / 0.85));
+                _rpm[f.Id] += (targetRpm - _rpm[f.Id]) * alpha;
+                f.CurrentRpm = _rpm[f.Id];
+            }
+
+            MaxObservedOtherFanPct = Math.Max(MaxObservedOtherFanPct, _cmd["/lpc/5"]);
+            MaxObservedOtherFanRpm = Math.Max(MaxObservedOtherFanRpm, _rpm["/lpc/5"]);
+            MinObservedPumpPct = Math.Min(MinObservedPumpPct, _cmd["/lpc/4"]);
+
+            return new TelemetrySnapshot
+            {
+                TimestampUtc = now,
+                CpuTempC = 43f,
+                FanRpms = new Dictionary<string, float>(_rpm),
+                FanCommands = new Dictionary<string, float>(_cmd)
+            };
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
     public void FinalizePerFanAcousticCurve_ImmuneToCrossFanDriftAndMouseClickSpike()
     {
         // Replays real RX 9070 XT raw dBFS data where earlier floor was -78.1..-79.45 dBFS

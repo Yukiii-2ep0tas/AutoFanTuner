@@ -52,6 +52,7 @@ public sealed class WebViewBridge : IDisposable
     private bool _pausedFanControlForCalibration;
     private bool _pumpLocatorSessionActive;
     private bool _pausedFanControlForPumpSession;
+    private readonly SemaphoreSlim _pumpSessionGate = new(1, 1);
     private bool _externalPumpConfirmed;
 
     private System.Threading.Timer? _livePollTimer;
@@ -368,31 +369,47 @@ public sealed class WebViewBridge : IDisposable
         if (_isCalibrating || _backend == null || !FanControlDiscovery.IsAdministrator())
             return new { active = false };
 
-        if (!_pumpLocatorSessionActive)
+        await _pumpSessionGate.WaitAsync();
+        try
         {
-            _pumpLocatorSessionActive = true;
-            _pausedFanControlForPumpSession = await PauseFanControlIfRunningAsync();
+            if (!_pumpLocatorSessionActive)
+            {
+                _pausedFanControlForPumpSession = await PauseFanControlIfRunningAsync();
+                var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
+                await orch.PinQuietFloorForPumpLocatorAsync(CancellationToken.None);
+                _pumpLocatorSessionActive = true;
+            }
+            return new { active = true, pausedFanControl = _pausedFanControlForPumpSession };
         }
-        var orch = new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
-        await orch.PinQuietFloorForPumpLocatorAsync(CancellationToken.None);
-        return new { active = true, pausedFanControl = _pausedFanControlForPumpSession };
+        finally
+        {
+            _pumpSessionGate.Release();
+        }
     }
 
     private async Task<object> HandleLeavePumpLocatorSessionAsync()
     {
-        if (!_pumpLocatorSessionActive) return new { active = false };
-        _pumpLocatorSessionActive = false;
         try { _pumpCts?.Cancel(); } catch { }
-        if (!_isCalibrating && _backend != null)
+        await _pumpSessionGate.WaitAsync();
+        try
         {
-            try { await _backend.RestoreDefaultsAsync(); } catch { }
+            if (!_pumpLocatorSessionActive) return new { active = false };
+            _pumpLocatorSessionActive = false;
+            if (!_isCalibrating && _backend != null)
+            {
+                try { await _backend.RestoreDefaultsAsync(); } catch { }
+            }
+            if (_pausedFanControlForPumpSession)
+            {
+                _pausedFanControlForPumpSession = false;
+                ResumeFanControlIfPaused();
+            }
+            return new { active = false };
         }
-        if (_pausedFanControlForPumpSession)
+        finally
         {
-            _pausedFanControlForPumpSession = false;
-            ResumeFanControlIfPaused();
+            _pumpSessionGate.Release();
         }
-        return new { active = false };
     }
 
     private async Task<object> HandlePulseFanChannelAsync(JsonElement payload)
@@ -407,19 +424,23 @@ public sealed class WebViewBridge : IDisposable
         int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 10000;
         bool duringStage1Pause = _activeOrchestrator != null;
 
-        _pumpCts?.Cancel();
-        _pumpCts?.Dispose();
-        _pumpCts = new CancellationTokenSource();
-        var ct = _pumpCts.Token;
+        // Cancel any previously running pulse BEFORE waiting on the gate so clicks are crisp and strictly serialized!
+        try { _pumpCts?.Cancel(); } catch { }
 
-        // If the Pump Locator dialog already holds the session open, avoid repeating the 5.7s exit/relaunch cycle!
-        bool pausedFcHere = !duringStage1Pause && !_pumpLocatorSessionActive && await PauseFanControlIfRunningAsync();
-        bool keepQuietAfter = duringStage1Pause || _pumpLocatorSessionActive;
+        await _pumpSessionGate.WaitAsync();
+        bool pausedFcHere = false;
         bool prevCal = _isCalibrating;
-        if (!duringStage1Pause) _isCalibrating = true;
-
         try
         {
+            _pumpCts?.Dispose();
+            _pumpCts = new CancellationTokenSource();
+            var ct = _pumpCts.Token;
+
+            // Guaranteed: if enterPumpLocatorSession was closing FanControl, it has ALREADY finished and pinned quiet floor!
+            pausedFcHere = !duringStage1Pause && !_pumpLocatorSessionActive && await PauseFanControlIfRunningAsync();
+            bool keepQuietAfter = duringStage1Pause || _pumpLocatorSessionActive;
+            if (!duringStage1Pause) _isCalibrating = true;
+
             var orch = _activeOrchestrator ?? new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
             void OnProgress(PumpLocatorProgressEvent ev) => PushEvent("pumpLocatorProgress", ev);
             orch.PumpLocatorProgressUpdated += OnProgress;
@@ -444,6 +465,7 @@ public sealed class WebViewBridge : IDisposable
                 _isCalibrating = prevCal;
                 if (pausedFcHere) ResumeFanControlIfPaused();
             }
+            _pumpSessionGate.Release();
         }
     }
 
@@ -770,6 +792,7 @@ public sealed class WebViewBridge : IDisposable
         await Task.Delay(800);
         if (Process.GetProcessesByName("FanControl").Length == 0)
         {
+            await Task.Delay(350);
             _log.Info("FanControl", "FanControl 已通过窗口关闭指令退出，总线独占就绪。");
             return true;
         }
