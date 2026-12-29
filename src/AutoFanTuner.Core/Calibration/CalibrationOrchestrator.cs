@@ -119,10 +119,10 @@ public sealed class CalibrationOrchestrator
 
         try
         {
-            // Keep all non-tested motherboard channels safely spinning at 75% so we never starve an unidentified pump!
-            var safeMap = candidates.ToDictionary(f => f.Id, _ => 75f);
+            // Keep non-tested motherboard channels at quiet 30% so the tested fan's 100% blast stands out clearly
+            var safeMap = candidates.ToDictionary(f => f.Id, _ => 30f);
             await _hw.SetAllFanSpeedsAsync(safeMap, ct);
-            await DelayScaledAsync(1200, ct);
+            await DelayScaledAsync(1000, ct);
 
             for (int i = 0; i < candidates.Count; i++)
             {
@@ -132,11 +132,11 @@ public sealed class CalibrationOrchestrator
                 double midPct = 100.0 * (i + 0.5) / candidates.Count;
                 double endPct = 100.0 * (i + 1.0) / candidates.Count;
 
-                // 1) High speed 100%
+                // 1) Full speed 100% for 5 seconds
                 var highCmds = new Dictionary<string, float>(safeMap) { [fan.Id] = 100f };
                 await _hw.SetAllFanSpeedsAsync(highCmds, ct);
-                int highMs = _fastSimulationTiming ? 80 : 4200;
-                int stepMs = _fastSimulationTiming ? 40 : 450;
+                int highMs = _fastSimulationTiming ? 80 : 5000;
+                int stepMs = _fastSimulationTiming ? 40 : 400;
                 for (int elapsed = 0; elapsed < highMs; elapsed += stepMs)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -244,7 +244,8 @@ public sealed class CalibrationOrchestrator
     }
 
     /// <summary>
-    /// Pulses a single fan channel for ear-based identification (used by Pump Locator single-fan test & Stage 3-1 "Re-listen").
+    /// Blows a single fan channel at 100% for a full 5 seconds (after brief spin-up) with live RPM progress updates,
+    /// then stops and restores defaults. Synchronized with Step 3 "再吹一下" full-speed behavior!
     /// </summary>
     public async Task PulseSingleFanAsync(string fanId, float highPct, float lowPct, int holdMs, bool keepLowAfter, CancellationToken ct)
     {
@@ -254,34 +255,93 @@ public sealed class CalibrationOrchestrator
 
         var baseSnap = ReadAugmentedSnapshot(double.NaN);
         float baseCpuC = baseSnap.CpuTempC;
-        int scaledHold = _fastSimulationTiming ? 60 : Math.Clamp(holdMs, 1500, 6000);
+        float clampedHigh = Math.Clamp(highPct, 20f, 100f);
+        int scaledHold = _fastSimulationTiming ? 80 : Math.Clamp(holdMs, 1500, 10000);
+        int stepMs = _fastSimulationTiming ? 30 : 350;
 
-        var highCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(highPct, 20f, 100f) };
-        await _hw.SetAllFanSpeedsAsync(highCmds, ct);
-        await Task.Delay(scaledHold, ct);
+        _log.Info("PumpLocator", $"吹一下 [{target.Name}]: 拉满 {clampedHigh:F0}% 保持 {scaledHold / 1000.0:F1}s 后停止");
 
-        if (lowPct >= 0)
+        try
         {
-            var lowCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(lowPct, 0f, 100f) };
-            await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
-            int step = _fastSimulationTiming ? 30 : 400;
-            for (int e = 0; e < scaledHold; e += step)
+            var highCmds = new Dictionary<string, float> { [target.Id] = clampedHigh };
+            await _hw.SetAllFanSpeedsAsync(highCmds, ct);
+
+            // Brief spin-up ramp (up to 1.6s) before counting the full 5s audible hold so fan truly hits max RPM
+            if (!_fastSimulationTiming)
+            {
+                double startRpm = baseSnap.FanRpms.TryGetValue(target.Id, out var sr) ? sr : target.CurrentRpm;
+                double prevRpm = startRpm;
+                var rampSw = Stopwatch.StartNew();
+                while (rampSw.ElapsedMilliseconds < 1600)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(320, ct);
+                    var rs = ReadAugmentedSnapshot(double.NaN);
+                    double curRpm = rs.FanRpms.TryGetValue(target.Id, out var r) ? r : 0;
+                    PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+                    {
+                        ActiveFanId = target.Id,
+                        ActiveFanName = target.Name,
+                        Phase = "加速至 100%",
+                        TargetPercent = clampedHigh,
+                        CurrentRpm = Math.Round(curRpm, 0),
+                        CpuTempC = Math.Round(rs.CpuTempC, 1),
+                        OverallPercent = Math.Round(Math.Min(15.0, rampSw.ElapsedMilliseconds / 1600.0 * 15.0), 1),
+                        Message = $"正在将 {target.Name} 拉满至 100%"
+                    });
+                    if (curRpm > startRpm + 250 && Math.Abs(curRpm - prevRpm) < 60) break;
+                    prevRpm = curRpm;
+                }
+            }
+
+            // Full 5-second sustained 100% hold with live countdown & RPM telemetry
+            var holdSw = Stopwatch.StartNew();
+            while (holdSw.ElapsedMilliseconds < scaledHold)
             {
                 ct.ThrowIfCancellationRequested();
-                await Task.Delay(step, ct);
-                var s = ReadAugmentedSnapshot(double.NaN);
-                if (!_fastSimulationTiming && s.CpuTempC >= Math.Clamp(baseCpuC + 8f, 70f, 78f))
-                    break;
+                int remainDelay = Math.Min(stepMs, Math.Max(20, scaledHold - (int)holdSw.ElapsedMilliseconds));
+                await Task.Delay(remainDelay, ct);
+                var snap = ReadAugmentedSnapshot(double.NaN);
+                double curRpm = snap.FanRpms.TryGetValue(target.Id, out var r) ? r : 0;
+                double frac = Math.Clamp((double)holdSw.ElapsedMilliseconds / scaledHold, 0, 1);
+                int secLeft = Math.Max(1, (int)Math.Ceiling((scaledHold - holdSw.ElapsedMilliseconds) / 1000.0));
+                PumpLocatorProgressUpdated?.Invoke(new PumpLocatorProgressEvent
+                {
+                    ActiveFanId = target.Id,
+                    ActiveFanName = target.Name,
+                    Phase = $"100% 吹风 {secLeft}s",
+                    TargetPercent = clampedHigh,
+                    CurrentRpm = Math.Round(curRpm, 0),
+                    CpuTempC = Math.Round(snap.CpuTempC, 1),
+                    OverallPercent = Math.Round(15.0 + frac * 85.0, 1),
+                    Message = $"正在以 100% 全速吹风 {target.Name}（剩余 {secLeft} 秒）"
+                });
+            }
+
+            if (lowPct >= 0)
+            {
+                var lowCmds = new Dictionary<string, float> { [target.Id] = Math.Clamp(lowPct, 0f, 100f) };
+                await _hw.SetAllFanSpeedsAsync(lowCmds, ct);
+                for (int e = 0; e < scaledHold; e += stepMs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(stepMs, ct);
+                    var s = ReadAugmentedSnapshot(double.NaN);
+                    if (!_fastSimulationTiming && s.CpuTempC >= Math.Clamp(baseCpuC + 8f, 70f, 78f))
+                        break;
+                }
             }
         }
-
-        if (keepLowAfter)
+        finally
         {
-            await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 20f }, ct);
-        }
-        else
-        {
-            await _hw.RestoreDefaultsAsync();
+            if (keepLowAfter)
+            {
+                await _hw.SetAllFanSpeedsAsync(new Dictionary<string, float> { [target.Id] = 20f }, CancellationToken.None);
+            }
+            else
+            {
+                await _hw.RestoreDefaultsAsync();
+            }
         }
     }
 

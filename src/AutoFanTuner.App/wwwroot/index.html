@@ -138,12 +138,7 @@
               <span>待连接</span>
             </span>
           </div>
-          <div class="top-actions">
-            <button class="m3-btn m3-btn-tonal" id="btnPreflight">
-              <i data-lucide="flask-conical"></i>
-              <span>执行收音校验</span>
-            </button>
-          </div>
+          <div class="top-actions"></div>
         </header>
 
         <div class="page-body audio-layout">
@@ -155,15 +150,6 @@
                 <span class="source-copy">
                   <strong>局域网 HTTPS</strong>
                   <span>手机扫码本地直传</span>
-                </span>
-                <i data-lucide="check" class="source-check"></i>
-              </button>
-
-              <button class="source-item" data-audio="mobile-cloud">
-                <span class="source-icon"><i data-lucide="smartphone"></i></span>
-                <span class="source-copy">
-                  <strong>云信令扫码</strong>
-                  <span>跨网段加密中继</span>
                 </span>
                 <i data-lucide="check" class="source-check"></i>
               </button>
@@ -199,6 +185,11 @@
               <div class="m3-progress-track">
                 <div class="m3-progress-bar" id="meterBarFill" style="width: 4%"></div>
               </div>
+
+              <button class="m3-btn m3-btn-tonal meter-preflight-btn" id="btnPreflight">
+                <i data-lucide="flask-conical"></i>
+                <span>执行收音校验</span>
+              </button>
             </div>
           </div>
 
@@ -211,21 +202,18 @@
                     <div class="title-md">本地局域网收音服务</div>
                     <div class="body-sm">手机与电脑连接同一 Wi-Fi 后扫码开启麦克风</div>
                   </div>
-                  <div class="inline-actions">
-                    <button class="m3-btn m3-btn-filled" id="btnStartLan">
-                      <i data-lucide="play"></i>
-                      <span>启动服务</span>
-                    </button>
-                    <a class="m3-btn m3-btn-outlined hidden" id="lanCertLink" target="_blank">
-                      <i data-lucide="file-key-2"></i>
-                      <span>下载证书</span>
-                    </a>
-                  </div>
                 </div>
 
                 <div class="qr-showcase">
-                  <div class="qr-box" id="lanQrContainer">
-                    <i data-lucide="qr-code" class="qr-placeholder"></i>
+                  <div class="qr-action-col">
+                    <div class="qr-box" id="lanQrContainer">
+                      <i data-lucide="qr-code" class="qr-placeholder"></i>
+                    </div>
+                    <button class="m3-btn m3-btn-filled qr-start-btn" id="btnStartLan">
+                      <i data-lucide="play"></i>
+                      <span>开启服务</span>
+                    </button>
+                    <div class="qr-proceed-hint">请点击手机页面上的【显示详细信息】或【继续访问】</div>
                   </div>
                   <div class="qr-info-list">
                     <div class="info-row">
@@ -233,52 +221,8 @@
                       <div class="info-val mono" id="lanQrUrl">--</div>
                     </div>
                     <div class="info-row">
-                      <span class="info-key"><i data-lucide="shield-check"></i><span>本地根证书地址</span></span>
-                      <div class="info-val mono" id="lanCertText">--</div>
-                    </div>
-                    <div class="info-row">
                       <span class="info-key"><i data-lucide="activity"></i><span>连接状态</span></span>
-                      <div class="info-val" id="lanConnState">等待启动服务</div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="audio-pane" id="pane-mobile-cloud">
-              <div class="m3-card-outlined connect-panel">
-                <div class="connect-top">
-                  <div>
-                    <div class="title-md">云信令扫码连接</div>
-                    <div class="body-sm">输入自建中继服务地址并生成一次性配对二维码</div>
-                  </div>
-                </div>
-                <div class="m3-field-row">
-                  <div class="m3-text-field">
-                    <i data-lucide="globe"></i>
-                    <input type="url" id="cloudRelayInput" placeholder="https://your-domain" />
-                  </div>
-                  <button class="m3-btn m3-btn-filled" id="btnConnectCloud">
-                    <i data-lucide="qr-code"></i>
-                    <span>生成二维码</span>
-                  </button>
-                </div>
-                <div class="qr-showcase">
-                  <div class="qr-box" id="cloudQrContainer">
-                    <i data-lucide="qr-code" class="qr-placeholder"></i>
-                  </div>
-                  <div class="qr-info-list">
-                    <div class="info-row">
-                      <span class="info-key"><i data-lucide="hash"></i><span>配对房间号</span></span>
-                      <div class="info-val mono" id="cloudRoomCode">------</div>
-                    </div>
-                    <div class="info-row">
-                      <span class="info-key"><i data-lucide="radio"></i><span>通道状态</span></span>
-                      <div class="info-val" id="rtcStatusText">待连接</div>
-                    </div>
-                    <div class="info-row">
-                      <span class="info-key"><i data-lucide="link"></i><span>扫码地址</span></span>
-                      <div class="info-val mono" id="cloudQrUrl">--</div>
+                      <div class="info-val" id="lanConnState">等待开启服务</div>
                     </div>
                   </div>
                 </div>
@@ -325,16 +269,6 @@
             <span class="m3-chip-neutral" id="calStageState">就绪</span>
           </div>
           <div class="top-actions">
-            <div class="m3-segmented" id="speedSegment">
-              <button class="seg-item active" data-speed="Standard">
-                <i data-lucide="target"></i>
-                <span>标准模式</span>
-              </button>
-              <button class="seg-item" data-speed="Fast">
-                <i data-lucide="zap"></i>
-                <span>快速模式</span>
-              </button>
-            </div>
             <button class="m3-btn m3-btn-dark hidden" id="btnEmergencyStop">
               <i data-lucide="octagon-x"></i>
               <span>急停</span>
@@ -347,17 +281,17 @@
           <div class="substage-tabs">
             <button class="sub-tab active" data-substage="1" id="pipe1">
               <span class="sub-code">3-1</span>
-              <span>声学扫频与定位</span>
+              <span>风扇噪音测试</span>
             </button>
             <i data-lucide="chevron-right" class="sub-sep"></i>
             <button class="sub-tab" data-substage="2" id="pipe2">
               <span class="sub-code">3-2</span>
-              <span>烤机散热与算力拐点</span>
+              <span>散热-噪音匹配测试</span>
             </button>
             <i data-lucide="chevron-right" class="sub-sep"></i>
             <button class="sub-tab" data-substage="3" id="pipe3">
               <span class="sub-code">3-3</span>
-              <span>瞬态波动与延时</span>
+              <span>瞬态热负载测试</span>
             </button>
           </div>
         </div>
@@ -549,7 +483,7 @@
           <div class="inline-actions">
             <button class="m3-btn m3-btn-filled m3-btn-lg" id="btnRunSubstage">
               <i data-lucide="play"></i>
-              <span>开始 3-1 声学扫频</span>
+              <span>开始 3-1 风扇噪音测试</span>
             </button>
             <button class="m3-btn m3-btn-filled m3-btn-lg hidden" id="btnConfirmNextSubstage">
               <i data-lucide="check-circle-2"></i>
@@ -590,28 +524,63 @@
         </header>
 
         <div class="page-body curves-layout">
+          <div class="curve-split">
+            <div class="plan-rail" id="fanPlanList"></div>
+
+            <div class="m3-card-outlined curve-detail-card">
+              <div class="curve-detail-head">
+                <div class="curve-detail-title">
+                  <strong id="selectedFanTitle">--</strong>
+                  <span class="m3-chip-tonal" id="selectedFanCurveType">--</span>
+                </div>
+                <div class="curve-chip-row" id="selectedFanChips"></div>
+              </div>
+
+              <div class="curve-canvas-wrap">
+                <canvas id="fanCurveCanvas"></canvas>
+              </div>
+
+              <div class="curve-note" id="selectedFanNote"></div>
+            </div>
+          </div>
+
           <div class="tune-strip">
             <div class="m3-card-tonal sliders-panel">
-              <div class="slider-item">
-                <div class="slider-head">
-                  <span>噪音容忍</span>
-                  <strong class="mono" id="lblNoiseTol">48%</strong>
+              <div class="sliders-hint">可根据个人偏好和实际环境温度微调曲线</div>
+              <div class="sliders-row">
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <span>噪音</span>
+                    <strong class="mono" id="lblNoiseTol">48%</strong>
+                  </div>
+                  <input type="range" class="m3-slider" id="slNoiseTol" min="0" max="100" value="48" />
+                  <div class="slider-ends">
+                    <span>更少噪音</span>
+                    <span>更多噪音</span>
+                  </div>
                 </div>
-                <input type="range" class="m3-slider" id="slNoiseTol" min="0" max="100" value="48" />
-              </div>
-              <div class="slider-item">
-                <div class="slider-head">
-                  <span>性能优先</span>
-                  <strong class="mono" id="lblTempTol">60%</strong>
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <span>性能</span>
+                    <strong class="mono" id="lblTempTol">60%</strong>
+                  </div>
+                  <input type="range" class="m3-slider" id="slTempTol" min="0" max="100" value="60" />
+                  <div class="slider-ends">
+                    <span>低性能</span>
+                    <span>高性能</span>
+                  </div>
                 </div>
-                <input type="range" class="m3-slider" id="slTempTol" min="0" max="100" value="60" />
-              </div>
-              <div class="slider-item">
-                <div class="slider-head">
-                  <span>室温补偿</span>
-                  <strong class="mono" id="lblAmbOffset">0°C</strong>
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <span>室温</span>
+                    <strong class="mono" id="lblAmbOffset">0°C</strong>
+                  </div>
+                  <input type="range" class="m3-slider" id="slAmbOffset" min="-10" max="15" value="0" />
+                  <div class="slider-ends">
+                    <span>低温环境</span>
+                    <span>高温环境</span>
+                  </div>
                 </div>
-                <input type="range" class="m3-slider" id="slAmbOffset" min="-10" max="15" value="0" />
               </div>
             </div>
 
@@ -632,26 +601,6 @@
                 <span class="kpi-label">性能留存</span>
                 <strong class="kpi-val mono" id="outClock">-- <small>%</small></strong>
               </div>
-            </div>
-          </div>
-
-          <div class="curve-split">
-            <div class="plan-rail" id="fanPlanList"></div>
-
-            <div class="m3-card-outlined curve-detail-card">
-              <div class="curve-detail-head">
-                <div class="curve-detail-title">
-                  <strong id="selectedFanTitle">--</strong>
-                  <span class="m3-chip-tonal" id="selectedFanCurveType">--</span>
-                </div>
-                <div class="curve-chip-row" id="selectedFanChips"></div>
-              </div>
-
-              <div class="curve-canvas-wrap">
-                <canvas id="fanCurveCanvas"></canvas>
-              </div>
-
-              <div class="curve-note" id="selectedFanNote"></div>
             </div>
           </div>
         </div>
@@ -739,7 +688,7 @@
             <div class="brand-badge"><i data-lucide="droplets"></i></div>
             <div>
               <h2>定位水冷泵通道</h2>
-              <p class="body-sm">依次试转主板通道，声音几乎无变化的高转速通道即为水泵</p>
+              <p class="body-sm">依次吹一下主板通道，拉满 100% 持续 5 秒后听不出风噪变化的即为水泵</p>
             </div>
           </div>
           <button class="m3-btn m3-btn-text" id="btnGuideBack1">返回</button>
@@ -748,7 +697,7 @@
         <div id="pumpAdminGuard" class="placement-prompt-bar hidden">
           <div class="placement-prompt-copy">
             <i data-lucide="shield-alert"></i>
-            <span>需要管理员权限才能驱动风扇执行水泵轮测</span>
+            <span>需要管理员权限才能驱动风扇执行吹风定位</span>
           </div>
           <button id="btnPumpRelaunchAdmin" class="m3-btn m3-btn-filled m3-btn-sm">
             <span>管理员重启</span>
@@ -757,14 +706,14 @@
 
         <div class="pump-toolbar">
           <button class="m3-btn m3-btn-filled" id="btnStartPumpAuto">
-            <i data-lucide="play"></i>
-            <span>自动轮测 100% 至 20%</span>
+            <i data-lucide="wind"></i>
+            <span>依次吹一下</span>
           </button>
           <button class="m3-btn m3-btn-dark hidden" id="btnStopPumpAuto">
             <i data-lucide="square"></i>
-            <span>停止轮测</span>
+            <span>停止吹风</span>
           </button>
-          <span class="body-sm" id="pumpAutoStatusText">听声音辨别几乎无风噪变化的水泵</span>
+          <span class="body-sm" id="pumpAutoStatusText">点击「吹一下」将风扇拉满 100% 保持 5 秒后自动停止</span>
         </div>
         <div class="m3-progress-track is-thin">
           <div class="m3-progress-bar" id="pumpAutoProgFill" style="width: 0%"></div>

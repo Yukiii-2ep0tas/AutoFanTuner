@@ -363,13 +363,18 @@ public sealed class WebViewBridge : IDisposable
     {
         if (_backend == null) throw new InvalidOperationException("硬件后端未初始化。");
         if (!FanControlDiscovery.IsAdministrator())
-            throw new InvalidOperationException("调速试转需要管理员权限，请先点击「管理员重启」。");
+            throw new InvalidOperationException("吹风测试需要管理员权限，请先点击「管理员重启」。");
 
         var fanId = payload.GetProperty("fanId").GetString() ?? "";
         float highPct = payload.TryGetProperty("highPct", out var hEl) ? (float)hEl.GetDouble() : 100f;
-        float lowPct = payload.TryGetProperty("lowPct", out var lEl) ? (float)lEl.GetDouble() : 20f;
-        int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 3500;
+        float lowPct = payload.TryGetProperty("lowPct", out var lEl) ? (float)lEl.GetDouble() : -1f;
+        int holdMs = payload.TryGetProperty("holdMs", out var mEl) ? mEl.GetInt32() : 5000;
         bool duringStage1Pause = _activeOrchestrator != null;
+
+        _pumpCts?.Cancel();
+        _pumpCts?.Dispose();
+        _pumpCts = new CancellationTokenSource();
+        var ct = _pumpCts.Token;
 
         bool pausedFc = !duringStage1Pause && await PauseFanControlIfRunningAsync();
         bool prevCal = _isCalibrating;
@@ -378,8 +383,21 @@ public sealed class WebViewBridge : IDisposable
         try
         {
             var orch = _activeOrchestrator ?? new CalibrationOrchestrator(_backend, _activeAudio, _cpuStress, _gpuStress, logger: _log);
-            await orch.PulseSingleFanAsync(fanId, highPct, lowPct, holdMs, keepLowAfter: duringStage1Pause, CancellationToken.None);
-            return new { ok = true, fanId };
+            void OnProgress(PumpLocatorProgressEvent ev) => PushEvent("pumpLocatorProgress", ev);
+            orch.PumpLocatorProgressUpdated += OnProgress;
+            try
+            {
+                await orch.PulseSingleFanAsync(fanId, highPct, lowPct, holdMs, keepLowAfter: duringStage1Pause, ct);
+            }
+            finally
+            {
+                orch.PumpLocatorProgressUpdated -= OnProgress;
+            }
+            return new { ok = true, cancelled = false, fanId };
+        }
+        catch (OperationCanceledException)
+        {
+            return new { ok = false, cancelled = true, fanId };
         }
         finally
         {
